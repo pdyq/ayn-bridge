@@ -133,6 +133,7 @@ Same shapes as Invidious, CORS `*` on every response.
 | --- | --- |
 | `GET /` or `GET /api/v1/stats` | Health probe (exempt from rate limits) |
 | `GET /api/v1/search?q=&page=&region=` | Video/channel search |
+| `GET /api/v1/comments/{id}?sort_by=top\|new&continuation=&region=` | Top-level comments, paged (~20 per page) |
 | `GET /api/v1/videos/{id}?region=` | Detail, related, progressive + audio streams with signed `proxyUrl`s |
 | `GET /api/v1/latest_version?id=&itag=&exp=&sig=` | Stream proxy: deciphered googlevideo passthrough with HTTP Range support (signed URLs only) |
 | `GET /api/v1/trending?region=` | Trending; returns 501 while YouTube rejects anonymous trending requests |
@@ -154,6 +155,9 @@ Same shapes as Invidious, CORS `*` on every response.
 - Responses are cached in memory: videos 15 min, search 3 min, channel feeds
   5 min, channel info 30 min, playlists 15 min, captions 30 min, transcripts
   24 h — so repeated traffic across users stays cheap for YouTube and the app.
+  Comments pages are not cached (their continuation cursor is bound to a live
+  YouTube page); continuation tokens are kept in memory for 30 minutes and are
+  retired after use.
 - `WARM_MINTER=1` runs the attestation at boot so the first request is fast.
 
 If videos still return 403 "Sign in to confirm you're not a bot" after a

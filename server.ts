@@ -19,7 +19,7 @@ import { buildURL, getHeaders, parseLooseJSON, USER_AGENT } from "bgutils-js/uti
 import { JSDOM } from "jsdom";
 import type { WebPoSignalOutput } from "bgutils-js/shared-types";
 
-const BRIDGE_VERSION = "1.0.1";
+const BRIDGE_VERSION = "1.1.0";
 const PORT = parseInt(Deno.env.get("PORT") || "8001", 10);
 const REQUEST_KEY = "O43z0dpjhgX20SCx4KAo";
 
@@ -637,6 +637,121 @@ async function handleSearch(url: URL): Promise<Record<string, unknown>> {
   const result = items as unknown as Record<string, unknown>;
   cacheSet(cacheKey, result, 3 * 60 * 1000);
   return result;
+}
+
+// ---------------------------------------------------------------- comments
+
+// youtubei.js continuations live on the Comments object (the raw token is
+// private), so keep a bounded map of short-lived, opaque continuation tokens.
+type CommentSession = { comments: any; ts: number };
+const commentSessions = new Map<string, CommentSession>();
+const COMMENT_SESSION_TTL_MS = 30 * 60 * 1000;
+const COMMENT_SESSIONS_LIMIT = 200;
+
+function pruneCommentSessions(): void {
+  const now = Date.now();
+  for (const [token, entry] of commentSessions) {
+    if (now - entry.ts > COMMENT_SESSION_TTL_MS) commentSessions.delete(token);
+  }
+  while (commentSessions.size > COMMENT_SESSIONS_LIMIT) {
+    const oldest = commentSessions.keys().next().value;
+    if (oldest === undefined) break;
+    commentSessions.delete(oldest);
+  }
+}
+
+function mapCommentThread(thread: any): Record<string, unknown> | null {
+  const comment = thread?.comment;
+  if (!comment) return null;
+  const author = comment.author || {};
+  return {
+    author: String(author.name || ""),
+    authorId: String(author.id || ""),
+    content: comment.content ? String(comment.content) : "",
+    publishedText: String(comment.published_time || ""),
+    likeCount: parseCount(comment.like_count),
+    commentId: String(comment.comment_id || ""),
+    isPinned: Boolean(comment.is_pinned),
+    authorIsChannelOwner: Boolean(comment.author_is_channel_owner),
+    replyCount: parseCount(comment.reply_count)
+  };
+}
+
+function commentsPayload(
+  videoId: string,
+  comments: any,
+  continuation: string
+): Record<string, unknown> {
+  const threads = Array.isArray(comments?.contents) ? comments.contents : [];
+  const items: Record<string, unknown>[] = [];
+  for (const thread of threads) {
+    const item = mapCommentThread(thread);
+    if (item) items.push(item);
+  }
+  const countText = comments?.header?.comments_count;
+  const payload: Record<string, unknown> = {
+    videoId,
+    commentCount: countText ? parseCount(String(countText)) : 0,
+    comments: items
+  };
+  if (continuation) payload.continuation = continuation;
+  return payload;
+}
+
+async function handleComments(
+  videoId: string,
+  url: URL
+): Promise<Record<string, unknown>> {
+  const region = url.searchParams.get("region") || "US";
+  const sortRaw = (
+    url.searchParams.get("sort_by") ||
+    url.searchParams.get("sort") ||
+    "top"
+  ).toLowerCase();
+  const sort: "TOP_COMMENTS" | "NEWEST_FIRST" =
+    sortRaw === "new" || sortRaw === "newest" ? "NEWEST_FIRST" : "TOP_COMMENTS";
+  const continuation = url.searchParams.get("continuation") || "";
+
+  const innertube = await getInnertube(region);
+  let page: any;
+
+  if (continuation) {
+    const entry = commentSessions.get(continuation);
+    if (!entry || Date.now() - entry.ts > COMMENT_SESSION_TTL_MS) {
+      commentSessions.delete(continuation);
+      throw new BridgeError(410, "Comments continuation expired. Reopen comments.");
+    }
+    try {
+      page = await entry.comments.getContinuation();
+    } catch (err: any) {
+      evictSession(region, err);
+      throw new BridgeError(
+        statusForError(err),
+        String(err?.message || "Comments failed")
+      );
+    }
+    // Only retire the cursor after the request succeeded; a transient failure
+    // can then be retried with the same token.
+    commentSessions.delete(continuation);
+  } else {
+    try {
+      page = await innertube.getComments(videoId, sort);
+    } catch (err: any) {
+      evictSession(region, err);
+      throw new BridgeError(
+        statusForError(err),
+        String(err?.message || "Comments failed")
+      );
+    }
+  }
+
+  let nextContinuation = "";
+  if (page?.has_continuation) {
+    pruneCommentSessions();
+    nextContinuation = crypto.randomUUID();
+    commentSessions.set(nextContinuation, { comments: page, ts: Date.now() });
+  }
+  return commentsPayload(videoId, page, nextContinuation);
 }
 
 async function getVideoPayload(videoId: string, region: string): Promise<Record<string, unknown>> {
@@ -1453,6 +1568,10 @@ Deno.serve({ port: PORT }, async (request: Request, info: Deno.ServeHandlerInfo)
         const workResult = await withWorkSlot(async () => {
           if (pathname === "/api/v1/search") {
             return json(await handleSearch(url));
+          }
+          const commentsMatch = /^\/api\/v1\/comments\/([A-Za-z0-9_-]+)$/.exec(pathname);
+          if (commentsMatch) {
+            return json(await handleComments(commentsMatch[1], url));
           }
           if (pathname === "/api/v1/trending") {
             return await handleTrending(url);
