@@ -66,6 +66,29 @@ Note on IPs: Fly runs on shared datacenter IPs. If YouTube starts bot-gating
 your deployment, switch regions or host the container on a home machine /
 VPS instead — the app falls back to Invidious in the meantime.
 
+### If videos return 403 "Sign in to confirm you're not a bot"
+
+Cloud egress IPs are frequently gated for the player endpoint even though
+search and `/api/v1/stats` keep working. The bridge already retries multiple
+client identities automatically. If videos still fail, in order of effort:
+
+1. **Host it on a residential connection** (home server, mini PC, Raspberry Pi)
+   behind a Cloudflare Tunnel — this is the reliable fix and avoids account
+   risk. Point KaiTube's Bridge endpoint at the tunnel URL.
+2. **Sign requests in with a burner YouTube account** (use a throwaway, not
+   your main account; account risk is yours):
+   ```sh
+   fly secrets set YOUTUBE_COOKIE='SID=...; HSID=...; SSID=...; APISID=...; SAPISID=...; __Secure-3PSID=...; __Secure-3PAPISID=...'
+   fly deploy
+   ```
+   Copy the full `Cookie` header from a logged-in youtube.com session.
+3. **Try another Fly region** (different egress IPs): `fly regions list`,
+   then move the machine, e.g. `fly scale count 0 --region sin` and
+   `fly scale count 1 --region sjc`.
+
+Startup logs report `cookie auth: enabled/disabled` so you can confirm which
+mode is active.
+
 ## Run locally
 
 Requires [Deno](https://deno.com) 2.x. The pinned dependency set is the

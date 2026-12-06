@@ -23,6 +23,12 @@ const BRIDGE_VERSION = "1.0.0";
 const PORT = parseInt(Deno.env.get("PORT") || "8001", 10);
 const REQUEST_KEY = "O43z0dpjhgX20SCx4KAo";
 
+// Optional YouTube cookies (a burner account recommended). Signing requests
+// in lifts the "confirm you're not a bot" gate that cloud IPs often hit.
+// Paste the full cookie header value, e.g. "SID=...; HSID=...; SSID=...;
+// APISID=...; SAPISID=...; __Secure-3PSID=...; __Secure-3PAPISID=...".
+const YOUTUBE_COOKIE = (Deno.env.get("YOUTUBE_COOKIE") || "").trim();
+
 // ------------------------------------------------------------ abuse controls
 // This bridge is a public service: there are no shared secrets or user
 // credentials anywhere. Protection comes from per-IP rate limits, a global
@@ -73,6 +79,7 @@ function getInnertube(region: string): Promise<Innertube> {
     };
     // Bind the session to the visitor data the PO tokens were minted for.
     if (visitorData) config.visitor_data = visitorData;
+    if (YOUTUBE_COOKIE) config.cookie = YOUTUBE_COOKIE;
     session = Innertube.create(config as any).catch((err) => {
       innertubeCache.delete(key);
       throw err;
@@ -304,7 +311,8 @@ async function createWebPoMinter(): Promise<MinterState> {
     headers: {
       accept: "*/*",
       "accept-language": "en-US,en;q=0.7",
-      "user-agent": USER_AGENT
+      "user-agent": USER_AGENT,
+      ...(YOUTUBE_COOKIE ? { cookie: YOUTUBE_COOKIE } : {})
     }
   });
   const pageHtml = await pageResponse.text();
@@ -345,7 +353,20 @@ async function createWebPoMinter(): Promise<MinterState> {
   const interpreterUrl =
     challenge.bgChallenge.interpreterUrl
       .privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
-  const interpreterJs = await (await fetch(`https:${interpreterUrl}`)).text();
+  const interpreterHref = `https:${interpreterUrl}`;
+  const interpreterHeaders: Record<string, string> = {};
+  try {
+    const interpreterHost = new URL(interpreterHref).hostname;
+    // Only attach the session cookie to YouTube hosts.
+    if (YOUTUBE_COOKIE && /(^|\.)youtube\.com$/.test(interpreterHost)) {
+      interpreterHeaders.cookie = YOUTUBE_COOKIE;
+    }
+  } catch (_err) {
+    // Ignore malformed interpreter URLs.
+  }
+  const interpreterJs = await (
+    await fetch(interpreterHref, { headers: interpreterHeaders })
+  ).text();
   new Function(interpreterJs)();
 
   const client = await BotGuardClient.create({
@@ -654,19 +675,41 @@ async function buildVideoPayload(videoId: string, region: string): Promise<Recor
     }
   }
 
+  // Metadata/playability attempts, most preferred first. Cloud IPs are often
+  // bot-gated for the WEB client; other client identities sometimes pass.
+  const attempts: Record<string, unknown>[] = [{}];
+  if (poToken) attempts.push({ po_token: poToken });
+  attempts.push({ client: "ANDROID" }, { client: "TV" });
+
   let info: any = null;
   let lastError: unknown = null;
-  try {
-    info = await innertube.getInfo(videoId);
-  } catch (err) {
-    lastError = err;
-  }
-  if (!info || (info.playability_status && info.playability_status.status !== "OK")) {
-    if (poToken) {
-      try {
-        info = await innertube.getInfo(videoId, { po_token: poToken });
-      } catch (err) {
-        lastError = err;
+  for (const attempt of attempts) {
+    try {
+      const candidate = await innertube.getInfo(videoId, attempt as any);
+      if (
+        candidate &&
+        candidate.playability_status &&
+        candidate.playability_status.status === "OK"
+      ) {
+        info = candidate;
+        break;
+      }
+      info = info || candidate;
+      lastError = candidate?.playability_status?.reason || lastError;
+    } catch (err) {
+      lastError = err;
+    }
+    if (info && info.playability_status?.status === "OK") break;
+    if (isBotError(lastError)) {
+      // Fresh identity for the next attempt.
+      innertubeCache.delete((region || "US").toUpperCase().slice(0, 8));
+      innertube = await getInnertube(region);
+      if (poToken) {
+        try {
+          (innertube.session.player as any).po_token = poToken;
+        } catch (_err) {
+          // Ignore
+        }
       }
     }
   }
@@ -688,14 +731,14 @@ async function buildVideoPayload(videoId: string, region: string): Promise<Recor
 
   // The parsed Format objects are parser-churned (no URL fields) for most
   // clients, so streams are harvested from RAW player responses: WEB carries
-  // progressive muxed formats, YTMUSIC carries classic audio URLs, and
-  // MWEB/ANDROID act as progressive fallbacks. Each is deciphered manually.
+  // progressive muxed formats, YTMUSIC/IOS carry classic audio URLs, and
+  // MWEB/ANDROID/IOS act as progressive fallbacks. Each is deciphered manually.
   const player = innertube.session.player;
 
   const rawWeb = await tryRawPlayer(innertube, videoId, "WEB", poToken);
   let progressiveRaw = rawWeb;
   if (!hasProgressiveFormats(progressiveRaw)) {
-    for (const clientName of ["MWEB", "ANDROID"]) {
+    for (const clientName of ["MWEB", "ANDROID", "IOS"]) {
       const raw = await tryRawPlayer(innertube, videoId, clientName);
       if (hasProgressiveFormats(raw)) {
         progressiveRaw = raw;
@@ -704,13 +747,14 @@ async function buildVideoPayload(videoId: string, region: string): Promise<Recor
     }
   }
   const rawYtm = await tryRawPlayer(innertube, videoId, "YTMUSIC");
+  const rawIos = await tryRawPlayer(innertube, videoId, "IOS");
 
   const parsedProgressive = (info.streaming_data?.formats ?? []).filter(
     (format: any) => String(format.mime_type ?? "").startsWith("video/")
   );
 
   const formatStreams = await buildStreams(
-    [rawWeb, progressiveRaw].filter(Boolean),
+    [rawWeb, progressiveRaw, rawIos].filter(Boolean),
     player,
     "video"
   );
@@ -730,7 +774,11 @@ async function buildVideoPayload(videoId: string, region: string): Promise<Recor
     }
   }
 
-  const adaptiveFormats = await buildStreams([rawYtm].filter(Boolean), player, "audio");
+  const adaptiveFormats = await buildStreams(
+    [rawYtm, rawIos].filter(Boolean),
+    player,
+    "audio"
+  );
 
   // Attach a short-lived signed proxy URL to every stream. The signature is a
   // per-video capability token (videoId|itag|exp, HMAC), not a shared secret:
@@ -1353,3 +1401,6 @@ if (Deno.env.get("WARM_MINTER") === "1") {
 }
 
 console.error(`[bridge] KaiTube bridge v${BRIDGE_VERSION} listening on port ${PORT}`);
+console.error(
+  `[bridge] cookie auth: ${YOUTUBE_COOKIE ? "enabled" : "disabled"}`
+);
