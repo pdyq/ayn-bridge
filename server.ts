@@ -1,0 +1,1136 @@
+/**
+ * KaiTube Bridge — a tiny personal backend that talks to YouTube's private
+ * InnerTube API the same way NewPipe does, and exposes an Invidious-shaped
+ * JSON surface for the KaiTube KaiOS app.
+ *
+ * Run locally:
+ *   deno run --allow-net --allow-env --allow-read bridge/server.ts
+ *
+ * Deploy once to Deno Deploy (see bridge/README.md) or any VPS. Point the
+ * KaiTube app's Settings -> Bridge at the URL. Invidious stays the fallback.
+ *
+ * NOT affiliated with YouTube. For personal use.
+ */
+
+import { Innertube, Log, Platform, type Types } from "youtubei.js";
+import { BotGuardClient } from "bgutils-js/botguard";
+import { WebPoMinter } from "bgutils-js/webpo";
+import { buildURL, getHeaders, parseLooseJSON, USER_AGENT } from "bgutils-js/utils";
+import { JSDOM } from "jsdom";
+import type { WebPoSignalOutput } from "bgutils-js/shared-types";
+
+const BRIDGE_VERSION = "1.0.0";
+const PORT = parseInt(Deno.env.get("PORT") || "8001", 10);
+const REQUEST_KEY = "O43z0dpjhgX20SCx4KAo";
+
+// Optional shared secret. When set, every route except the health endpoints
+// must be requested as /<secret>/api/v1/... — a path prefix rather than a
+// header, because KaiOS <audio>/<video> sources cannot send custom headers.
+const BRIDGE_SECRET = (Deno.env.get("BRIDGE_SECRET") || "").trim();
+
+Log.setLevel(Log.Level.NONE);
+
+// Innertube needs a JS evaluator to decipher stream URLs. `new Function` is
+// fine in Deno (the browser-only CSP concerns do not apply server-side).
+Platform.shim.eval = async (data: Types.BuildScriptResult) =>
+  new Function(data.output)();
+
+// ---------------------------------------------------------------- Innertube
+
+const innertubeCache = new Map<string, Promise<Innertube>>();
+
+function getInnertube(region: string): Promise<Innertube> {
+  const key = (region || "US").toUpperCase().slice(0, 8);
+  let session = innertubeCache.get(key);
+  if (!session) {
+    session = Innertube.create({
+      retrieve_player: true,
+      generate_session_locally: true,
+      enable_session_cache: false,
+      location: key,
+      lang: "en"
+    }).catch((err) => {
+      innertubeCache.delete(key);
+      throw err;
+    });
+    innertubeCache.set(key, session);
+  }
+  return session;
+}
+
+function isBotError(err: unknown): boolean {
+  const message = String((err as any)?.message || err || "").toLowerCase();
+  return (
+    message.includes("sign in") ||
+    message.includes("bot") ||
+    message.includes("challenge") ||
+    message.includes("token")
+  );
+}
+
+// YouTube degrades to bot-checks when a session goes stale; evicting the
+// cached session forces a fresh identity on the next request.
+function evictSession(region: string, err: unknown) {
+  if (!isBotError(err)) return;
+  const key = (region || "US").toUpperCase().slice(0, 8);
+  if (innertubeCache.has(key)) {
+    innertubeCache.delete(key);
+    console.error("[bridge] session evicted due to bot error");
+  }
+}
+
+// ------------------------------------------------------------ response cache
+
+const responseCache = new Map<string, { ts: number; ttl: number; payload: unknown }>();
+const RESPONSE_CACHE_LIMIT = 200;
+
+function cacheGet(key: string): unknown | null {
+  const entry = responseCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.ts > entry.ttl) {
+    responseCache.delete(key);
+    return null;
+  }
+  return entry.payload;
+}
+
+function cacheSet(key: string, payload: unknown, ttl: number): void {
+  responseCache.set(key, { ts: Date.now(), ttl, payload });
+  if (responseCache.size > RESPONSE_CACHE_LIMIT) {
+    const oldest = responseCache.keys().next().value;
+    if (oldest !== undefined) responseCache.delete(oldest);
+  }
+}
+
+// ------------------------------------------------------------------ PO token
+
+type MinterState = {
+  minter: WebPoMinter;
+  createdAt: number;
+  ttlSecs: number;
+};
+
+let minterState: MinterState | null = null;
+let minterInitPromise: Promise<void> | null = null;
+
+async function initMinter(): Promise<void> {
+  minterState = null;
+  try {
+    const created = await createWebPoMinter();
+    minterState = created;
+    console.error("[bridge] PO token minter ready");
+  } catch (err) {
+    console.error("[bridge] PO token init failed:", (err as any)?.message || err);
+  }
+}
+
+function minterExpired(): boolean {
+  if (!minterState) return true;
+  const ageSec = (Date.now() - minterState.createdAt) / 1000;
+  return ageSec > Math.max(60, (minterState.ttlSecs || 21600) * 0.8);
+}
+
+// Mints a content-bound PO token, re-running the full attestation when the
+// minter is missing, expired (integrity token TTL), or the mint fails.
+async function mintPoToken(videoId: string): Promise<string | undefined> {
+  if (!minterState && !minterInitPromise) {
+    minterInitPromise = initMinter().finally(() => {
+      minterInitPromise = null;
+    });
+  }
+  if (minterInitPromise) await minterInitPromise;
+  if (!minterState || minterExpired()) {
+    await initMinter();
+  }
+  if (!minterState) return undefined;
+  try {
+    return await minterState.minter.mintAsWebsafeString(videoId);
+  } catch (err) {
+    console.error("[bridge] PO mint failed, re-attesting:", (err as any)?.message || err);
+    await initMinter();
+    if (!minterState) return undefined;
+    try {
+      return await minterState.minter.mintAsWebsafeString(videoId);
+    } catch (_err) {
+      return undefined;
+    }
+  }
+}
+
+async function createWebPoMinter(): Promise<MinterState> {
+  const dom = new JSDOM(
+    '<!DOCTYPE html><html lang="en"><head><title></title></head><body></body></html>',
+    {
+      url: "https://www.youtube.com",
+      referrer: "https://www.youtube.com/",
+      userAgent: USER_AGENT
+    }
+  );
+
+  const pageResponse = await fetch("https://www.youtube.com", {
+    headers: {
+      accept: "*/*",
+      "accept-language": "en-US,en;q=0.7",
+      "user-agent": USER_AGENT
+    }
+  });
+  const pageHtml = await pageResponse.text();
+
+  const ytConfig = pageHtml.match(/ytcfg\.set\(({.+?})\);/s)?.[1];
+  if (!ytConfig) throw new Error("Could not find ytcfg in the YouTube home page");
+
+  dom.window.yt = { config_: JSON.parse(ytConfig) };
+
+  Object.assign(globalThis, {
+    yt: dom.window.yt,
+    window: dom.window,
+    document: dom.window.document,
+    location: dom.window.location,
+    origin: dom.window.origin
+  });
+  if (!("navigator" in globalThis)) {
+    Object.defineProperty(globalThis, "navigator", {
+      value: dom.window.navigator,
+      configurable: true
+    });
+  }
+
+  const attestation = pageHtml.match(/window\.ytAtN\(\s*({[\s\S]*?})\s*\)/)?.[1];
+  if (!attestation) throw new Error("Could not find challenge in page HTML");
+
+  const challengeJson = parseLooseJSON(attestation);
+  const challenge = challengeJson.R;
+
+  const interpreterUrl =
+    challenge.bgChallenge.interpreterUrl
+      .privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
+  const interpreterJs = await (await fetch(`https:${interpreterUrl}`)).text();
+  new Function(interpreterJs)();
+
+  const client = await BotGuardClient.create({
+    program: challenge.bgChallenge.program,
+    globalName: challenge.bgChallenge.globalName,
+    globalObject: globalThis
+  });
+
+  const webPoSignalOutput: WebPoSignalOutput = [];
+  const botguardResponse = await client.snapshot({ webPoSignalOutput });
+
+  const integrityResponse = await fetch(buildURL("GenerateIT", true), {
+    method: "POST",
+    headers: getHeaders(),
+    body: JSON.stringify([REQUEST_KEY, botguardResponse])
+  });
+  if (!integrityResponse.ok) {
+    throw new Error("GenerateIT failed: " + integrityResponse.status);
+  }
+  const [integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken] =
+    (await integrityResponse.json()) as [string, number, number, string];
+
+  const minter = await WebPoMinter.create(
+    { integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken },
+    webPoSignalOutput
+  );
+  return { minter, createdAt: Date.now(), ttlSecs: Number(estimatedTtlSecs) || 21600 };
+}
+
+// ---------------------------------------------------------------- shape maps
+
+type Thumb = { url: string; width: number; height: number; quality: string };
+
+function standardThumbs(videoId: string): Thumb[] {
+  return [
+    { url: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`, width: 480, height: 360, quality: "high" },
+    { url: `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`, width: 320, height: 180, quality: "medium" },
+    { url: `https://i.ytimg.com/vi/${videoId}/default.jpg`, width: 120, height: 90, quality: "default" }
+  ];
+}
+
+function mapThumbnails(thumbnails: unknown): Thumb[] {
+  if (!Array.isArray(thumbnails)) return [];
+  return thumbnails
+    .map((t) => {
+      const url = t?.url ? String(t.url) : "";
+      const width = Number(t?.width) || 0;
+      const height = Number(t?.height) || 0;
+      if (!url) return null;
+      let quality = "default";
+      if (width >= 480) quality = "high";
+      else if (width >= 300) quality = "medium";
+      return { url, width, height, quality };
+    })
+    .filter(Boolean) as Thumb[];
+}
+
+function parseCount(text: unknown): number {
+  if (text === undefined || text === null) return 0;
+  let raw = String(text).replace(/,/g, "").replace(/\s+/g, " ").trim();
+  const match = /^([\d.]+)\s*([KMB])?/i.exec(raw);
+  if (!match) return 0;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value)) return 0;
+  const suffix = (match[2] || "").toUpperCase();
+  if (suffix === "K") return Math.round(value * 1000);
+  if (suffix === "M") return Math.round(value * 1000000);
+  if (suffix === "B") return Math.round(value * 1000000000);
+  return Math.round(value);
+}
+
+function approxEpochFromRelative(text: unknown): number {
+  if (!text) return 0;
+  const match = /(\d+)\s*(second|sec|minute|min|hour|hr|day|week|wk|month|mo|year|yr|y)s?\.?\s+(?:ago)?/i.exec(
+    String(text)
+  );
+  if (!match) return 0;
+  const amount = Number(match[1]);
+  const unit = match[2].toLowerCase();
+  const secondsPerUnit: Record<string, number> = {
+    second: 1,
+    sec: 1,
+    minute: 60,
+    min: 60,
+    hour: 3600,
+    hr: 3600,
+    day: 86400,
+    week: 604800,
+    wk: 604800,
+    month: 2592000,
+    mo: 2592000,
+    year: 31536000,
+    yr: 31536000,
+    y: 31536000
+  };
+  return Math.floor(Date.now() / 1000) - amount * (secondsPerUnit[unit] || 0);
+}
+
+function parseDurationText(text: unknown): number {
+  const parts = String(text || "").split(":").map((part) => parseInt(part, 10));
+  if (parts.some((part) => !Number.isFinite(part))) return 0;
+  let seconds = 0;
+  for (const part of parts) seconds = seconds * 60 + part;
+  return seconds;
+}
+
+const VIEWS_RE = /views|\d+(\.\d+)?\s?[KMB]$/i;
+const AGE_RE = /ago$/i;
+
+function mapClassicVideo(node: any, channelNameFallback?: string): Record<string, unknown> {
+  const publishedText = node.published?.text ?? "";
+  return {
+    type: "video",
+    videoId: node.id,
+    title: node.title?.text ?? "",
+    author: node.author?.name ?? channelNameFallback ?? "",
+    authorId: node.author?.id ?? node.channel_id ?? "",
+    lengthSeconds: node.duration?.seconds ?? 0,
+    viewCount: parseCount(node.view_count?.text ?? node.short_view_count_text?.text),
+    viewCountText: node.view_count?.text ?? node.short_view_count_text?.text ?? "",
+    publishedText,
+    published: approxEpochFromRelative(publishedText),
+    liveNow: Boolean(node.is_live),
+    videoThumbnails: mapThumbnails(node.thumbnails)
+  };
+}
+
+function deepFind(obj: unknown, key: string): unknown[] {
+  const results: unknown[] = [];
+  const walk = (value: unknown, depth: number) => {
+    if (!value || depth > 14 || results.length >= 4) return;
+    if (Array.isArray(value)) {
+      for (const item of value) walk(item, depth + 1);
+      return;
+    }
+    if (typeof value === "object") {
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (k === key) results.push(v);
+        walk(v, depth + 1);
+      }
+    }
+  };
+  walk(obj, 0);
+  return results;
+}
+
+function mapLockupVideo(node: any, channelNameFallback?: string): Record<string, unknown> | null {
+  const videoId = node.content_id ? String(node.content_id) : "";
+  if (!videoId || node.content_type !== "VIDEO") return null;
+
+  const title = node.metadata?.title?.text ?? "";
+
+  const thumbs = mapThumbnails(node.content_image?.image);
+  if (thumbs.length === 0) thumbs.push(...standardThumbs(videoId));
+
+  let lengthSeconds = 0;
+  const overlays = node.content_image?.overlays ?? [];
+  for (const overlay of overlays) {
+    for (const badge of overlay.badges ?? []) {
+      if (badge?.text && /^\d+:\d{2}(:\d{2})?$/.test(String(badge.text))) {
+        lengthSeconds = parseDurationText(badge.text);
+      }
+    }
+  }
+
+  const rows = node.metadata?.metadata?.metadata_rows ?? [];
+  const parts: string[] = [];
+  for (const row of rows) {
+    for (const part of row.metadata_parts ?? []) {
+      const text = String(part?.text?.text ?? part?.text ?? part?.content?.text ?? "");
+      if (text) parts.push(text);
+    }
+  }
+
+  const viewPart = parts.find((part) => VIEWS_RE.test(part) && !AGE_RE.test(part)) ?? "";
+  const agePart = parts.find((part) => AGE_RE.test(part)) ?? "";
+  const authorPart =
+    parts.find((part) => !VIEWS_RE.test(part) && !AGE_RE.test(part)) ?? "";
+
+  const a11y = node.metadata?.image?.a11y_label ?? "";
+  const a11yAuthor = /Go to channel (.+)$/.exec(String(a11y))?.[1] ?? "";
+
+  const browseId = deepFind(node.metadata?.image?.renderer_context, "browseId")[0];
+
+  const publishedText = agePart;
+  return {
+    type: "video",
+    videoId,
+    title,
+    author: authorPart || a11yAuthor || channelNameFallback || "",
+    authorId: String(browseId ?? ""),
+    lengthSeconds,
+    viewCount: parseCount(viewPart),
+    viewCountText: viewPart,
+    publishedText,
+    published: approxEpochFromRelative(publishedText),
+    liveNow: false,
+    videoThumbnails: thumbs
+  };
+}
+
+function mapVideo(node: any, channelNameFallback?: string): Record<string, unknown> | null {
+  if (!node) return null;
+  if (node.content_id) return mapLockupVideo(node, channelNameFallback);
+  if (node.id && node.title) return mapClassicVideo(node, channelNameFallback);
+  return null;
+}
+
+function mapChannel(node: any): Record<string, unknown> {
+  return {
+    type: "channel",
+    authorId: node.id,
+    author: node.author?.name ?? node.title?.text ?? "",
+    authorThumbnails: mapThumbnails(node.author?.thumbnails),
+    subCount: parseCount(node.subscribers?.text),
+    subCountText: node.subscribers?.text ?? "",
+    description: node.description_snippet?.text ?? ""
+  };
+}
+
+function containerFromMime(mimeType: string): string {
+  const mime = String(mimeType || "").toLowerCase();
+  if (mime.includes("3gpp")) return "3gp";
+  if (mime.includes("webm")) return "webm";
+  if (mime.includes("mpeg")) return "mp4";
+  return "mp4";
+}
+
+// ---------------------------------------------------------------- endpoints
+
+async function handleSearch(url: URL): Promise<Record<string, unknown>> {
+  const q = (url.searchParams.get("q") || "").trim();
+  if (!q) return [] as unknown as Record<string, unknown>;
+  const page = Math.max(1, parseInt(url.searchParams.get("page") || "1", 10) || 1);
+  const region = url.searchParams.get("region") || "US";
+
+  const innertube = await getInnertube(region);
+  let search: any;
+  try {
+    search = await innertube.search(q);
+  } catch (err: any) {
+    evictSession(region, err);
+    throw new BridgeError(statusForError(err), String(err?.message || "Search failed"));
+  }
+  for (let i = 1; i < page; i++) {
+    if (!search.has_continuation) break;
+    search = await search.getContinuation();
+  }
+
+  const items: Record<string, unknown>[] = [];
+  for (const node of search.results) {
+    if (node.type === "Channel") {
+      items.push(mapChannel(node));
+      continue;
+    }
+    const video = mapVideo(node);
+    if (video) items.push(video);
+  }
+  return items as unknown as Record<string, unknown>;
+}
+
+async function getVideoPayload(videoId: string, region: string): Promise<Record<string, unknown>> {
+  const cacheKey = `video:${videoId}:${(region || "US").toUpperCase()}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached as Record<string, unknown>;
+
+  const payload = await buildVideoPayload(videoId, region);
+  cacheSet(cacheKey, payload, 15 * 60 * 1000);
+  return payload;
+}
+
+async function buildVideoPayload(videoId: string, region: string): Promise<Record<string, unknown>> {
+  const innertube = await getInnertube(region);
+
+  const poToken = await mintPoToken(videoId);
+  if (poToken) {
+    // Embed the PO token into every deciphered URL (Player.decipher appends it).
+    try {
+      (innertube.session.player as any).po_token = poToken;
+    } catch (_err) {
+      // Ignore
+    }
+  }
+
+  let info: any = null;
+  let lastError: unknown = null;
+  try {
+    info = await innertube.getInfo(videoId);
+  } catch (err) {
+    lastError = err;
+  }
+  if (!info || (info.playability_status && info.playability_status.status !== "OK")) {
+    if (poToken) {
+      try {
+        info = await innertube.getInfo(videoId, { po_token: poToken });
+      } catch (err) {
+        lastError = err;
+      }
+    }
+  }
+  if (!info) {
+    evictSession(region, lastError);
+    throw new BridgeError(
+      statusForError(lastError),
+      String((lastError as any)?.message || "Video unavailable")
+    );
+  }
+
+  if (info.playability_status && info.playability_status.status !== "OK") {
+    evictSession(region, info.playability_status.reason);
+    throw new BridgeError(
+      403,
+      String(info.playability_status.reason || "This video is unavailable")
+    );
+  }
+
+  // The parsed Format objects are parser-churned (no URL fields) for most
+  // clients, so streams are harvested from RAW player responses: WEB carries
+  // progressive muxed formats, YTMUSIC carries classic audio URLs, and
+  // MWEB/ANDROID act as progressive fallbacks. Each is deciphered manually.
+  const player = innertube.session.player;
+
+  const rawWeb = await tryRawPlayer(innertube, videoId, "WEB", poToken);
+  let progressiveRaw = rawWeb;
+  if (!hasProgressiveFormats(progressiveRaw)) {
+    for (const clientName of ["MWEB", "ANDROID"]) {
+      const raw = await tryRawPlayer(innertube, videoId, clientName);
+      if (hasProgressiveFormats(raw)) {
+        progressiveRaw = raw;
+        break;
+      }
+    }
+  }
+  const rawYtm = await tryRawPlayer(innertube, videoId, "YTMUSIC");
+
+  const parsedProgressive = (info.streaming_data?.formats ?? []).filter(
+    (format: any) => String(format.mime_type ?? "").startsWith("video/")
+  );
+
+  const formatStreams = await buildStreams(
+    [rawWeb, progressiveRaw].filter(Boolean),
+    player,
+    "video"
+  );
+  for (const format of parsedProgressive) {
+    if (formatStreams.some((entry) => entry.itag === format.itag)) continue;
+    try {
+      const urlValue = await format.decipher(player);
+      formatStreams.push({
+        itag: format.itag,
+        url: urlValue,
+        type: format.mime_type ?? "",
+        container: containerFromMime(format.mime_type ?? ""),
+        qualityLabel: format.quality_label ?? ""
+      });
+    } catch (_err) {
+      // Skip formats that fail to decipher.
+    }
+  }
+
+  const adaptiveFormats = await buildStreams([rawYtm].filter(Boolean), player, "audio");
+
+  const recommended: Record<string, unknown>[] = [];
+  for (const node of info.watch_next_feed ?? []) {
+    const video = mapVideo(node);
+    if (video) {
+      recommended.push(video);
+      if (recommended.length >= 30) break;
+    }
+  }
+
+  const author = info.basic_info.author;
+  const authorName = typeof author === "string" ? author : author?.name ?? "";
+  const authorThumbs =
+    typeof author === "object" && author !== null ? author.thumbnails : undefined;
+
+  const thumbs = mapThumbnails(info.basic_info.thumbnails);
+  if (thumbs.length === 0) thumbs.push(...standardThumbs(videoId));
+
+  return {
+    videoId: info.basic_info.id ?? videoId,
+    title: info.basic_info.title ?? "",
+    author: authorName,
+    authorId: info.basic_info.channel_id ?? "",
+    authorThumbnails: mapThumbnails(authorThumbs),
+    subCountText:
+      (typeof author === "object" && author !== null ? author.subscriber_count : "") ?? "",
+    viewCount: info.basic_info.view_count ?? 0,
+    likeCount: info.basic_info.like_count ?? 0,
+    publishedText: info.primary_info?.date_text?.text ?? "",
+    lengthSeconds: info.basic_info.duration ?? 0,
+    liveNow: Boolean(info.basic_info.is_live),
+    videoThumbnails: thumbs,
+    recommendedVideos: recommended,
+    formatStreams,
+    adaptiveFormats
+  };
+}
+
+async function handleVideo(videoId: string, url: URL): Promise<Record<string, unknown>> {
+  const region = url.searchParams.get("region") || "US";
+  return await getVideoPayload(videoId, region);
+}
+
+// ------------------------------------------------------------- stream proxy
+
+async function handleStreamProxy(url: URL, request: Request): Promise<Response> {
+  const videoId = (url.searchParams.get("id") || "").trim();
+  const itag = parseInt(url.searchParams.get("itag") || "0", 10);
+  if (!videoId || !itag) {
+    return json({ error: "Missing id or itag" }, 400);
+  }
+  const region = url.searchParams.get("region") || "US";
+
+  let payload: Record<string, unknown>;
+  try {
+    payload = await getVideoPayload(videoId, region);
+  } catch (err: any) {
+    const status = err instanceof BridgeError ? err.status : 500;
+    return json({ error: String(err?.message || "Video unavailable") }, status);
+  }
+
+  const streams = [
+    ...((payload.formatStreams as Record<string, unknown>[]) || []),
+    ...((payload.adaptiveFormats as Record<string, unknown>[]) || [])
+  ];
+  const stream = streams.find((entry) => Number(entry.itag) === itag);
+  if (!stream) {
+    return json({ error: "Format not found" }, 404);
+  }
+
+  const upstreamHeaders = new Headers();
+  upstreamHeaders.set("user-agent", USER_AGENT);
+  upstreamHeaders.set("accept", "*/*");
+  const range = request.headers.get("range");
+  if (range) upstreamHeaders.set("range", range);
+
+  let upstream: Response;
+  try {
+    upstream = await fetch(String(stream.url), { headers: upstreamHeaders });
+  } catch (_err) {
+    return json({ error: "Upstream stream fetch failed" }, 502);
+  }
+  if (!upstream.ok) {
+    return json({ error: `Upstream stream failed (${upstream.status})` }, upstream.status);
+  }
+
+  const headers = new Headers();
+  headers.set("Access-Control-Allow-Origin", "*");
+  headers.set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges");
+  const contentType = upstream.headers.get("content-type");
+  if (contentType) headers.set("Content-Type", contentType);
+  const contentLength = upstream.headers.get("content-length");
+  if (contentLength) headers.set("Content-Length", contentLength);
+  const contentRange = upstream.headers.get("content-range");
+  if (contentRange) headers.set("Content-Range", contentRange);
+  const acceptRanges = upstream.headers.get("accept-ranges");
+  if (acceptRanges) headers.set("Accept-Ranges", acceptRanges);
+  headers.set("Cache-Control", "private, max-age=3600");
+
+  return new Response(upstream.body, { status: upstream.status, headers });
+}
+
+// ----------------------------------------------------------------- trending
+
+async function handleTrending(url: URL): Promise<Response> {
+  const region = url.searchParams.get("region") || "US";
+  const innertube = await getInnertube(region);
+
+  // Anonymous FEtrending browse is rejected by YouTube for most clients as of
+  // 2026; this is the best-known mobile-web request and may keep working
+  // intermittently. Report 501 when YouTube refuses so clients can fall back.
+  try {
+    const response = await innertube.actions.execute("/browse", {
+      browseId: "FEtrending",
+      params: "4gINGgt5dG1vYmlsZQ%3D%3D",
+      client: "MWEB",
+      parse: true
+    });
+    const videos = (response as any)?.videos ?? [];
+    const items: Record<string, unknown>[] = [];
+    for (const node of videos) {
+      const video = mapVideo(node);
+      if (video) items.push(video);
+    }
+    if (items.length === 0) {
+      return json({ error: "Trending is not available from this bridge." }, 501);
+    }
+    return json({ items, source: "trending" });
+  } catch (err) {
+    evictSession(region, err);
+    return json(
+      { error: "Trending is not available from this bridge: YouTube rejected the request." },
+      501
+    );
+  }
+}
+
+// ----------------------------------------------------------------- playlists
+
+async function handlePlaylist(playlistId: string, url: URL): Promise<Record<string, unknown>> {
+  const region = url.searchParams.get("region") || "US";
+  const innertube = await getInnertube(region);
+
+  let playlist: any;
+  try {
+    playlist = await innertube.getPlaylist(playlistId);
+  } catch (err: any) {
+    evictSession(region, err);
+    throw new BridgeError(
+      statusForError(err),
+      String(err?.message || "Playlist unavailable")
+    );
+  }
+
+  const items: Record<string, unknown>[] = [];
+  for (const node of playlist.items ?? []) {
+    const video = mapVideo(node);
+    if (video) items.push(video);
+  }
+
+  return {
+    title: playlist.info?.title ?? "",
+    author: playlist.info?.author?.name ?? "",
+    authorId: playlist.info?.author?.id ?? "",
+    videoCount: playlist.info?.total_items ?? items.length,
+    videos: items
+  };
+}
+
+// ------------------------------------------------------------- channel info
+
+async function handleChannelInfo(ucid: string, url: URL): Promise<Record<string, unknown>> {
+  const region = url.searchParams.get("region") || "US";
+  const innertube = await getInnertube(region);
+
+  let channel: any;
+  try {
+    channel = await innertube.getChannel(ucid);
+  } catch (err: any) {
+    evictSession(region, err);
+    throw new BridgeError(
+      statusForError(err),
+      String(err?.message || "Channel unavailable")
+    );
+  }
+
+  const headerTexts: string[] = [];
+  const headerRows = channel?.header?.content?.metadata?.metadata_rows ?? [];
+  for (const row of headerRows) {
+    for (const part of row.metadata_parts ?? []) {
+      const text = String(part?.text?.text ?? part?.text?.content ?? "");
+      if (text) headerTexts.push(text);
+    }
+  }
+
+  return {
+    authorId: ucid,
+    author:
+      channel.metadata?.title ??
+      channel.header?.page_title ??
+      channel.header?.content?.title?.text?.text ??
+      "",
+    authorThumbnails: mapThumbnails(channel.metadata?.avatar),
+    subCountText: headerTexts.find((text) => /subscriber/i.test(text)) ?? "",
+    videoCountText: headerTexts.find((text) => /video/i.test(text)) ?? "",
+    description:
+      channel.metadata?.description ??
+      channel.header?.content?.description?.description?.text ??
+      "",
+    // The new channel UI no longer ships banner art in this response.
+    banner: []
+  };
+}
+
+// ---------------------------------------------------------------- captions
+
+async function handleCaptions(videoId: string, url: URL): Promise<Record<string, unknown>> {
+  const region = url.searchParams.get("region") || "US";
+  const innertube = await getInnertube(region);
+
+  let info: any;
+  try {
+    // getTranscript() needs the watch-next page (engagement panels), so the
+    // full getInfo is required here rather than getBasicInfo.
+    info = await innertube.getInfo(videoId);
+  } catch (err: any) {
+    evictSession(region, err);
+    throw new BridgeError(
+      statusForError(err),
+      String(err?.message || "Video unavailable")
+    );
+  }
+
+  const tracks = (info.captions?.caption_tracks ?? []).map((track: any) => ({
+    language_code: track.language_code ?? "",
+    name: String(track.name ?? "").replace(/\s*\(auto-generated\)\s*$/i, ""),
+    kind: track.kind ?? "",
+    is_auto: track.kind === "asr"
+  }));
+
+  const lang = (url.searchParams.get("lang") || "").trim();
+  if (!lang) {
+    return { videoId, caption_tracks: tracks };
+  }
+
+  const track = (info.captions?.caption_tracks ?? []).find(
+    (candidate: any) => candidate.language_code === lang
+  );
+  if (!track) {
+    throw new BridgeError(404, "Caption track not found");
+  }
+
+  const baseUrl = track.base_url;
+  if (!baseUrl) {
+    throw new BridgeError(404, "Caption track has no source URL");
+  }
+
+  const cues = await fetchCaptionCues(baseUrl, lang);
+  return { videoId, language: lang, cues };
+}
+
+// The get_transcript InnerTube endpoint is blocked for anonymous sessions,
+// so cues are pulled straight from the timedtext source: prefer the json3
+// flavor and fall back to parsing the classic XML.
+async function fetchCaptionCues(baseUrl: string, lang: string): Promise<Record<string, unknown>[]> {
+  const jsonUrl = `${baseUrl}&fmt=json3&xorb=2&xobt=3&xovt=3`;
+  try {
+    const response = await fetch(jsonUrl);
+    if (response.ok) {
+      const data = await response.json();
+      const cues: Record<string, unknown>[] = [];
+      for (const event of data.events ?? []) {
+        if (!event.segs) continue;
+        const text = event.segs
+          .map((seg: any) => String(seg.utf8 ?? "").replace(/\n/g, " "))
+          .join("")
+          .trim();
+        if (!text) continue;
+        cues.push({
+          start_ms: Math.floor(Number(event.tStartMs) || 0),
+          end_ms: Math.floor((Number(event.tStartMs) || 0) + (Number(event.dDurationMs) || 0)),
+          text
+        });
+      }
+      if (cues.length > 0) return cues;
+    }
+  } catch (_err) {
+    // Fall through to the XML parser.
+  }
+
+  const xmlResponse = await fetch(baseUrl);
+  if (!xmlResponse.ok) {
+    throw new BridgeError(502, "Caption source fetch failed");
+  }
+  const xml = await xmlResponse.text();
+  const cues: Record<string, unknown>[] = [];
+  const pattern = /<text\s+start="([\d.]+)"\s+dur="([\d.]+)"[^>]*>([\s\S]*?)<\/text>/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(xml)) !== null) {
+    const text = decodeXml(match[3]);
+    if (!text) continue;
+    cues.push({
+      start_ms: Math.floor(Number(match[1]) * 1000),
+      end_ms: Math.floor((Number(match[1]) + Number(match[2])) * 1000),
+      text
+    });
+  }
+  if (cues.length === 0) {
+    throw new BridgeError(502, "Caption source could not be parsed");
+  }
+  return cues;
+}
+
+function decodeXml(text: string): string {
+  return text
+    .replace(/<br\s*\/?>/gi, " ")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .trim();
+}
+
+// ------------------------------------------------------------ raw item maps
+
+async function handleChannel(ucid: string, url: URL): Promise<Record<string, unknown>[]> {
+  const region = url.searchParams.get("region") || "US";
+  const innertube = await getInnertube(region);
+
+  let channel;
+  try {
+    channel = await innertube.getChannel(ucid);
+  } catch (err: any) {
+    evictSession(region, err);
+    throw new BridgeError(statusForError(err), String(err?.message || "Channel unavailable"));
+  }
+
+  const channelName = channel.metadata?.title ?? "";
+  const items: Record<string, unknown>[] = [];
+  for (const node of channel.videos ?? []) {
+    const video = mapVideo(node, channelName);
+    if (video) items.push(video);
+  }
+  return items;
+}
+
+async function tryRawPlayer(
+  innertube: Innertube,
+  videoId: string,
+  clientName: string,
+  poToken?: string
+): Promise<any | null> {
+  try {
+    const payload: Record<string, unknown> = {
+      videoId,
+      racyCheckOk: true,
+      contentCheckOk: true,
+      playbackContext: {
+        contentPlaybackContext: {
+          vis: 0,
+          splay: false,
+          lactMilliseconds: "-1",
+          signatureTimestamp: innertube.session.player?.signature_timestamp
+        }
+      },
+      client: clientName,
+      parse: false
+    };
+    if (poToken) {
+      payload.serviceIntegrityDimensions = { poToken };
+    }
+    const response = await innertube.actions.execute("/player", payload);
+    return (response as any)?.data ?? null;
+  } catch (_err) {
+    return null;
+  }
+}
+
+function hasProgressiveFormats(raw: any): boolean {
+  const formats = raw?.streamingData?.formats ?? [];
+  return formats.some((format: any) =>
+    String(format.mimeType ?? "").startsWith("video/")
+  );
+}
+
+async function buildStreams(
+  rawList: any[],
+  player: any,
+  kind: "video" | "audio"
+): Promise<Record<string, unknown>[]> {
+  const streams: Record<string, unknown>[] = [];
+  const seen = new Set<number>();
+  for (const raw of rawList) {
+    const streamingData = raw?.streamingData;
+    if (!streamingData) continue;
+    const list =
+      kind === "video" ? streamingData.formats ?? [] : streamingData.adaptiveFormats ?? [];
+    for (const format of list) {
+      const mime = String(format.mimeType ?? "");
+      const wanted = kind === "video" ? mime.startsWith("video/") : mime.startsWith("audio/");
+      if (!wanted) continue;
+      if (!format.url && !format.signatureCipher && !format.cipher) continue;
+      if (seen.has(format.itag)) continue;
+      seen.add(format.itag);
+      try {
+        const urlValue = await player.decipher(
+          format.url,
+          format.signatureCipher,
+          format.cipher
+        );
+        const entry: Record<string, unknown> = {
+          itag: Number(format.itag) || 0,
+          url: urlValue,
+          type: mime,
+          container: containerFromMime(mime),
+          qualityLabel: String(format.qualityLabel ?? format.quality ?? "")
+        };
+        if (kind === "audio") entry.bitrate = Number(format.bitrate) || 0;
+        streams.push(entry);
+      } catch (_err) {
+        // Skip formats that fail to decipher.
+      }
+    }
+  }
+  return streams;
+}
+
+function statusForError(err: unknown): number {
+  const message = String((err as any)?.message || err || "").toLowerCase();
+  if (
+    message.includes("not available") ||
+    message.includes("not found") ||
+    message.includes("unavailable") ||
+    message.includes("invalid id")
+  ) {
+    return 404;
+  }
+  if (
+    message.includes("sign in") ||
+    message.includes("bot") ||
+    message.includes("token") ||
+    message.includes("challenge")
+  ) {
+    return 403;
+  }
+  return 500;
+}
+
+class BridgeError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+// ------------------------------------------------------------------ HTTP
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8" }
+  });
+}
+
+function withCors(response: Response): Response {
+  const headers = new Headers(response.headers);
+  headers.set("Access-Control-Allow-Origin", "*");
+  headers.set("Access-Control-Allow-Methods", "GET, OPTIONS");
+  headers.set("Access-Control-Allow-Headers", "*");
+  return new Response(response.body, { status: response.status, headers });
+}
+
+// With BRIDGE_SECRET set, strip the /<secret> prefix; health endpoints stay
+// public so platform health checks work without credentials.
+function authorizedPath(pathname: string): string | null {
+  if (!BRIDGE_SECRET) return pathname;
+  if (pathname === "/" || pathname === "/api/v1/stats" || pathname === "/health") {
+    return pathname;
+  }
+  const prefix = `/${BRIDGE_SECRET}`;
+  if (pathname === prefix) return "/";
+  if (pathname.startsWith(`${prefix}/`)) return pathname.slice(prefix.length);
+  return null;
+}
+
+function redactPath(pathname: string): string {
+  if (BRIDGE_SECRET) return pathname.replace(`/${BRIDGE_SECRET}/`, "/<secret>/");
+  return pathname;
+}
+
+Deno.serve({ port: PORT }, async (request: Request) => {
+  const startedAt = Date.now();
+  let response: Response;
+
+  if (request.method === "OPTIONS") {
+    response = withCors(new Response(null, { status: 204 }));
+  } else {
+    const url = new URL(request.url);
+    const pathname = authorizedPath(url.pathname);
+
+    if (pathname === null) {
+      response = withCors(json({ error: "Unauthorized" }, 401));
+    } else if (pathname === "/") {
+      response = withCors(json({ ok: true, service: "kaitube-bridge", version: BRIDGE_VERSION }));
+    } else if (pathname === "/health" || pathname === "/api/v1/stats") {
+      response = withCors(
+        json({ ok: true, software: { name: "kaitube-bridge", version: BRIDGE_VERSION } })
+      );
+    } else {
+      url.pathname = pathname;
+      try {
+        if (pathname === "/api/v1/search") {
+          response = withCors(json(await handleSearch(url)));
+        } else if (pathname === "/api/v1/trending") {
+          response = withCors(await handleTrending(url));
+        } else if (pathname === "/api/v1/latest_version") {
+          response = withCors(await handleStreamProxy(url, request));
+        } else {
+          const videoMatch = /^\/api\/v1\/videos\/([A-Za-z0-9_-]+)$/.exec(pathname);
+          if (videoMatch) {
+            response = withCors(json(await handleVideo(videoMatch[1], url)));
+          } else {
+            const playlistMatch = /^\/api\/v1\/playlists\/([A-Za-z0-9_-]+)$/.exec(pathname);
+            if (playlistMatch) {
+              response = withCors(json(await handlePlaylist(playlistMatch[1], url)));
+            } else {
+              const captionsMatch = /^\/api\/v1\/captions\/([A-Za-z0-9_-]+)$/.exec(pathname);
+              if (captionsMatch) {
+                response = withCors(json(await handleCaptions(captionsMatch[1], url)));
+              } else {
+                const channelLatestMatch = /^\/api\/v1\/channels\/([A-Za-z0-9_-]+)\/latest$/.exec(pathname);
+                if (channelLatestMatch) {
+                  response = withCors(json(await handleChannel(channelLatestMatch[1], url)));
+                } else {
+                  const channelMatch = /^\/api\/v1\/channels\/([A-Za-z0-9_-]+)$/.exec(pathname);
+                  if (channelMatch) {
+                    response = withCors(json(await handleChannelInfo(channelMatch[1], url)));
+                  } else {
+                    response = withCors(json({ error: "Not found" }, 404));
+                  }
+                }
+              }
+            }
+          }
+        }
+      } catch (err: any) {
+        const status = err instanceof BridgeError ? err.status : 500;
+        console.error("[bridge]", status, err?.message || err);
+        response = withCors(json({ error: String(err?.message || "Internal error") }, status));
+      }
+    }
+  }
+
+  const elapsedMs = Date.now() - startedAt;
+  console.error(`[req] ${request.method} ${redactPath(new URL(request.url).pathname)} ${response.status} ${elapsedMs}ms`);
+  return response;
+});
+
+if (Deno.env.get("WARM_MINTER") === "1") {
+  initMinter().then(() => {
+    console.error("[bridge] warm start complete");
+  });
+}
+
+console.error(`[bridge] KaiTube bridge v${BRIDGE_VERSION} listening on port ${PORT}`);

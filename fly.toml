@@ -1,0 +1,30 @@
+# KaiTube bridge deployment. Adjust app name and region before deploying.
+app = "kaitube-bridge"
+primary_region = "sin"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1
+
+[http_service]
+  internal_port = 8001
+  force_https = true
+  auto_stop_machines = false
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    type = "requests"
+    hard_limit = 25
+
+  [[http_service.checks]]
+    [http_service.checks.health]
+      path = "/api/v1/stats"
+      interval = "15s"
+      timeout = "10s"
+      grace_period = "30s"
+      method = "GET"

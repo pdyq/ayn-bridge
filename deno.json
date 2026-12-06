@@ -1,0 +1,12 @@
+{
+  "imports": {
+    "bgutils-js": "npm:bgutils-js@4.0.3",
+    "bgutils-js/": "npm:/bgutils-js@4.0.3/",
+    "jsdom": "npm:jsdom@31.0.1",
+    "youtubei.js": "npm:youtubei.js@18.3.0"
+  },
+  "tasks": {
+    "start": "deno run --allow-net --allow-env --allow-read server.ts",
+    "check": "deno check server.ts"
+  }
+}
