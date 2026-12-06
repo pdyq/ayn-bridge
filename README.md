@@ -102,13 +102,22 @@ Same shapes as Invidious, CORS `*` on every response.
 
 ## Reliability behavior
 
-- PO tokens are minted per video; the minter re-attests automatically when the
-  integrity token nears expiry or a mint fails.
-- Sessions are evicted and recreated when YouTube answers with bot-check errors.
+- PO tokens are minted per video and bound to the *same visitor data* as the
+  InnerTube sessions (a fresh youtube.com page load supplies both), which is
+  what keeps YouTube from bot-gating playback.
+- The minter re-attests automatically when the integrity token nears expiry
+  or a mint fails; sessions are rebuilt with the new visitor data.
+- Sessions are evicted and recreated when YouTube answers with bot-check
+  errors.
 - Responses are cached in memory: videos 15 min, search 3 min, channel feeds
   5 min, channel info 30 min, playlists 15 min, captions 30 min, transcripts
   24 h — so repeated traffic across users stays cheap for YouTube and the app.
 - `WARM_MINTER=1` runs the attestation at boot so the first request is fast.
+
+If videos still return 403 "Sign in to confirm you're not a bot" after a
+redeploy, the host IP itself is likely flagged: try another Fly region or run
+the container from a residential connection / VPS you control. Search and
+`/api/v1/stats` can keep working while the player endpoint is gated.
 
 ## Other hosts
 

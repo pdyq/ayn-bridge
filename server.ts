@@ -63,13 +63,17 @@ function getInnertube(region: string): Promise<Innertube> {
   const key = (region || "US").toUpperCase().slice(0, 8);
   let session = innertubeCache.get(key);
   if (!session) {
-    session = Innertube.create({
+    const visitorData = minterState?.visitorData || "";
+    const config: Record<string, unknown> = {
       retrieve_player: true,
       generate_session_locally: true,
       enable_session_cache: false,
       location: key,
       lang: "en"
-    }).catch((err) => {
+    };
+    // Bind the session to the visitor data the PO tokens were minted for.
+    if (visitorData) config.visitor_data = visitorData;
+    session = Innertube.create(config as any).catch((err) => {
       innertubeCache.delete(key);
       throw err;
     });
@@ -228,6 +232,9 @@ type MinterState = {
   minter: WebPoMinter;
   createdAt: number;
   ttlSecs: number;
+  // The visitor data used to obtain the BotGuard attestation. PO tokens are
+  // bound to it, so Innertube sessions must use the same value.
+  visitorData: string;
 };
 
 let minterState: MinterState | null = null;
@@ -238,7 +245,13 @@ async function initMinter(): Promise<void> {
   try {
     const created = await createWebPoMinter();
     minterState = created;
-    console.error("[bridge] PO token minter ready");
+    // Sessions created before the minter existed (or with an older visitor
+    // data) would produce invalid PO tokens; force them to be rebuilt.
+    innertubeCache.clear();
+    console.error(
+      "[bridge] PO token minter ready (visitor data bound, length %d)",
+      created.visitorData.length
+    );
   } catch (err) {
     console.error("[bridge] PO token init failed:", (err as any)?.message || err);
   }
@@ -296,10 +309,18 @@ async function createWebPoMinter(): Promise<MinterState> {
   });
   const pageHtml = await pageResponse.text();
 
-  const ytConfig = pageHtml.match(/ytcfg\.set\(({.+?})\);/s)?.[1];
-  if (!ytConfig) throw new Error("Could not find ytcfg in the YouTube home page");
+  const ytConfigRaw = pageHtml.match(/ytcfg\.set\(({.+?})\);/s)?.[1];
+  if (!ytConfigRaw) throw new Error("Could not find ytcfg in the YouTube home page");
 
-  dom.window.yt = { config_: JSON.parse(ytConfig) };
+  const ytConfig = JSON.parse(ytConfigRaw);
+  const visitorData =
+    String(
+      ytConfig.VISITOR_DATA ||
+        ytConfig.INNERTUBE_CONTEXT?.client?.visitorData ||
+        ""
+    ).trim();
+
+  dom.window.yt = { config_: ytConfig };
 
   Object.assign(globalThis, {
     yt: dom.window.yt,
@@ -351,7 +372,12 @@ async function createWebPoMinter(): Promise<MinterState> {
     { integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken },
     webPoSignalOutput
   );
-  return { minter, createdAt: Date.now(), ttlSecs: Number(estimatedTtlSecs) || 21600 };
+  return {
+    minter,
+    createdAt: Date.now(),
+    ttlSecs: Number(estimatedTtlSecs) || 21600,
+    visitorData
+  };
 }
 
 // ---------------------------------------------------------------- shape maps
@@ -603,9 +629,22 @@ async function getVideoPayload(videoId: string, region: string): Promise<Record<
 }
 
 async function buildVideoPayload(videoId: string, region: string): Promise<Record<string, unknown>> {
-  const innertube = await getInnertube(region);
+  let innertube = await getInnertube(region);
 
   const poToken = await mintPoToken(videoId);
+
+  // The minter may have finished (re)attesting after this session was built,
+  // which changes the visitor data the PO token is bound to. Rebuild the
+  // session when that happened so the token is accepted.
+  const boundVisitor = minterState?.visitorData || "";
+  const sessionVisitor = String(
+    (innertube.session as any)?.context?.client?.visitorData || ""
+  );
+  if (boundVisitor && sessionVisitor !== boundVisitor) {
+    innertubeCache.delete((region || "US").toUpperCase().slice(0, 8));
+    innertube = await getInnertube(region);
+  }
+
   if (poToken) {
     // Embed the PO token into every deciphered URL (Player.decipher appends it).
     try {
