@@ -1,12 +1,12 @@
 # KaiTube bridge deployment. Adjust app name and region before deploying.
-app = "kaitube-bridge"
+app = "kaitube-bridge-pdyq"
 primary_region = "sin"
 
 [build]
   dockerfile = "Dockerfile"
 
 [[vm]]
-  memory = "512mb"
+  memory = "1gb"
   cpu_kind = "shared"
   cpus = 1
 

@@ -649,6 +649,21 @@ async function getVideoPayload(videoId: string, region: string): Promise<Record<
   return payload;
 }
 
+// Drop the cached payload and the current session, then rebuild. Used when
+// googlevideo rejects an otherwise-valid stream URL while a session/PO token
+// is being refreshed.
+async function refreshVideoPayload(
+  videoId: string,
+  region: string
+): Promise<Record<string, unknown>> {
+  const cacheKey = `video:${videoId}:${(region || "US").toUpperCase()}`;
+  responseCache.delete(cacheKey);
+  evictSession(region, new Error("bot challenge on stream fetch"));
+  const payload = await buildVideoPayload(videoId, region);
+  cacheSet(cacheKey, payload, 15 * 60 * 1000);
+  return payload;
+}
+
 async function buildVideoPayload(videoId: string, region: string): Promise<Record<string, unknown>> {
   let innertube = await getInnertube(region);
 
@@ -730,22 +745,27 @@ async function buildVideoPayload(videoId: string, region: string): Promise<Recor
   }
 
   // The parsed Format objects are parser-churned (no URL fields) for most
-  // clients, so streams are harvested from RAW player responses: WEB carries
-  // progressive muxed formats, YTMUSIC/IOS carry classic audio URLs, and
-  // MWEB/ANDROID/IOS act as progressive fallbacks. Each is deciphered manually.
+  // clients, so streams are harvested from RAW player responses. WEB stream
+  // URLs are PO-token gated and intermittently 403 even when the metadata
+  // request succeeds, so prefer clients whose streams work without a token:
+  // ANDROID for progressive muxed, VISIONOS for adaptive audio. Each is
+  // deciphered manually.
   const player = innertube.session.player;
 
-  const rawWeb = await tryRawPlayer(innertube, videoId, "WEB", poToken);
-  let progressiveRaw = rawWeb;
-  if (!hasProgressiveFormats(progressiveRaw)) {
-    for (const clientName of ["MWEB", "ANDROID", "IOS"]) {
-      const raw = await tryRawPlayer(innertube, videoId, clientName);
-      if (hasProgressiveFormats(raw)) {
-        progressiveRaw = raw;
-        break;
-      }
+  const rawAndroid = await tryRawPlayer(innertube, videoId, "ANDROID");
+  const progressiveSources: any[] = [rawAndroid];
+  if (!hasProgressiveFormats(rawAndroid)) {
+    for (const clientName of ["IOS", "MWEB", "WEB"]) {
+      const raw =
+        clientName === "WEB"
+          ? await tryRawPlayer(innertube, videoId, "WEB", poToken)
+          : await tryRawPlayer(innertube, videoId, clientName);
+      if (!raw) continue;
+      progressiveSources.push(raw);
+      if (hasProgressiveFormats(raw)) break;
     }
   }
+  const rawVision = await tryRawPlayer(innertube, videoId, "VISIONOS");
   const rawYtm = await tryRawPlayer(innertube, videoId, "YTMUSIC");
   const rawIos = await tryRawPlayer(innertube, videoId, "IOS");
 
@@ -754,7 +774,7 @@ async function buildVideoPayload(videoId: string, region: string): Promise<Recor
   );
 
   const formatStreams = await buildStreams(
-    [rawWeb, progressiveRaw, rawIos].filter(Boolean),
+    [...progressiveSources, rawIos].filter(Boolean),
     player,
     "video"
   );
@@ -775,7 +795,7 @@ async function buildVideoPayload(videoId: string, region: string): Promise<Recor
   }
 
   const adaptiveFormats = await buildStreams(
-    [rawYtm, rawIos].filter(Boolean),
+    [rawVision, rawYtm, rawIos, rawAndroid].filter(Boolean),
     player,
     "audio"
   );
@@ -860,45 +880,77 @@ async function handleStreamProxy(url: URL, request: Request): Promise<Response> 
   const expSec = parseInt(url.searchParams.get("exp") || "0", 10);
   const sig = (url.searchParams.get("sig") || "").trim();
   if (!(await verifyStreamSig(videoId, itag, expSec, sig))) {
+    console.error(
+      `[stream] 403 id=${videoId} itag=${itag} exp=${expSec} ` +
+        `now=${Math.floor(Date.now() / 1000)} sigLen=${sig.length} ` +
+        `query=${url.search.slice(0, 220)} ` +
+        `ua=${(request.headers.get("user-agent") || "").slice(0, 60)}`
+    );
     return json({ error: "Invalid or expired stream URL" }, 403);
   }
   if (Date.now() / 1000 > expSec) {
+    console.error(`[stream] 403 expired id=${videoId} itag=${itag} exp=${expSec}`);
     return json({ error: "Stream URL expired" }, 403);
   }
 
   const region = url.searchParams.get("region") || "US";
 
-  let payload: Record<string, unknown>;
-  try {
-    payload = await getVideoPayload(videoId, region);
-  } catch (err: any) {
-    const status = err instanceof BridgeError ? err.status : 500;
-    return json({ error: String(err?.message || "Video unavailable") }, status);
-  }
-
-  const streams = [
-    ...((payload.formatStreams as Record<string, unknown>[]) || []),
-    ...((payload.adaptiveFormats as Record<string, unknown>[]) || [])
-  ];
-  const stream = streams.find((entry) => Number(entry.itag) === itag);
-  if (!stream) {
-    return json({ error: "Format not found" }, 404);
-  }
-
-  const upstreamHeaders = new Headers();
-  upstreamHeaders.set("user-agent", USER_AGENT);
-  upstreamHeaders.set("accept", "*/*");
+  const streamHeaders = new Headers();
+  streamHeaders.set("user-agent", USER_AGENT);
+  streamHeaders.set("accept", "*/*");
   const range = request.headers.get("range");
-  if (range) upstreamHeaders.set("range", range);
+  if (range) streamHeaders.set("range", range);
 
-  let upstream: Response;
-  try {
-    upstream = await fetch(String(stream.url), { headers: upstreamHeaders });
-  } catch (_err) {
-    return json({ error: "Upstream stream fetch failed" }, 502);
-  }
-  if (!upstream.ok) {
+  // googlevideo occasionally rejects an otherwise-valid URL (403) while a
+  // session/PO token is refreshing. Rebuild once with a fresh session and retry
+  // before surfacing the failure to the client.
+  let upstream: Response | null = null;
+  let stream: Record<string, unknown> | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let payload: Record<string, unknown>;
+    try {
+      payload =
+        attempt === 0
+          ? await getVideoPayload(videoId, region)
+          : await refreshVideoPayload(videoId, region);
+    } catch (err: any) {
+      const status = err instanceof BridgeError ? err.status : 500;
+      console.error(
+        `[stream] payload-error ${status} id=${videoId} itag=${itag} ` +
+          `msg=${String(err?.message || err).slice(0, 120)}`
+      );
+      return json({ error: String(err?.message || "Video unavailable") }, status);
+    }
+
+    const streams = [
+      ...((payload.formatStreams as Record<string, unknown>[]) || []),
+      ...((payload.adaptiveFormats as Record<string, unknown>[]) || [])
+    ];
+    const found = streams.find((entry) => Number(entry.itag) === itag);
+    stream = (found as Record<string, unknown> | undefined) || null;
+    if (!stream) {
+      return json({ error: "Format not found" }, 404);
+    }
+
+    try {
+      upstream = await fetch(String(stream.url), { headers: streamHeaders });
+    } catch (_err) {
+      return json({ error: "Upstream stream fetch failed" }, 502);
+    }
+    if (upstream.ok) break;
+
+    console.error(
+      `[stream] upstream ${upstream.status} id=${videoId} itag=${itag} ` +
+        `range=${request.headers.get("range") || "none"} ` +
+        `type=${String(stream.type || "").slice(0, 30)} attempt=${attempt + 1}`
+    );
+    if (attempt === 0 && (upstream.status === 403 || upstream.status === 410)) {
+      continue;
+    }
     return json({ error: `Upstream stream failed (${upstream.status})` }, upstream.status);
+  }
+  if (!upstream || !upstream.ok) {
+    return json({ error: "Upstream stream failed" }, 502);
   }
 
   const headers = new Headers();
