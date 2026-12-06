@@ -19,7 +19,7 @@ import { buildURL, getHeaders, parseLooseJSON, USER_AGENT } from "bgutils-js/uti
 import { JSDOM } from "jsdom";
 import type { WebPoSignalOutput } from "bgutils-js/shared-types";
 
-const BRIDGE_VERSION = "1.0.0";
+const BRIDGE_VERSION = "1.0.1";
 const PORT = parseInt(Deno.env.get("PORT") || "8001", 10);
 const REQUEST_KEY = "O43z0dpjhgX20SCx4KAo";
 
