@@ -1,6 +1,4 @@
 .git
 .gitignore
 README.md
-Dockerfile
 fly.toml
-deno.lock
