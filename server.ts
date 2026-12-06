@@ -19,7 +19,7 @@ import { buildURL, getHeaders, parseLooseJSON, USER_AGENT } from "bgutils-js/uti
 import { JSDOM } from "jsdom";
 import type { WebPoSignalOutput } from "bgutils-js/shared-types";
 
-const BRIDGE_VERSION = "1.0.0";
+const BRIDGE_VERSION = "1.0.1";
 const PORT = parseInt(Deno.env.get("PORT") || "8001", 10);
 const REQUEST_KEY = "O43z0dpjhgX20SCx4KAo";
 
@@ -802,8 +802,24 @@ async function buildVideoPayload(videoId: string, region: string): Promise<Recor
 
   const author = info.basic_info.author;
   const authorName = typeof author === "string" ? author : author?.name ?? "";
-  const authorThumbs =
+  const authorThumbsRaw =
     typeof author === "object" && author !== null ? author.thumbnails : undefined;
+  let authorThumbnails = mapThumbnails(authorThumbsRaw);
+  let subCountText =
+    (typeof author === "object" && author !== null ? author.subscriber_count : "") ?? "";
+  const channelId = info.basic_info.channel_id ?? "";
+
+  // The parsed author is often just a name string, so the avatar and
+  // subscriber label are resolved from the channel profile (cached).
+  if (channelId && (authorThumbnails.length === 0 || !subCountText)) {
+    const profile = await getChannelProfile(innertube, channelId);
+    if (authorThumbnails.length === 0 && profile.avatars.length > 0) {
+      authorThumbnails = profile.avatars;
+    }
+    if (!subCountText && profile.subCountText) {
+      subCountText = profile.subCountText;
+    }
+  }
 
   const thumbs = mapThumbnails(info.basic_info.thumbnails);
   if (thumbs.length === 0) thumbs.push(...standardThumbs(videoId));
@@ -812,10 +828,9 @@ async function buildVideoPayload(videoId: string, region: string): Promise<Recor
     videoId: info.basic_info.id ?? videoId,
     title: info.basic_info.title ?? "",
     author: authorName,
-    authorId: info.basic_info.channel_id ?? "",
-    authorThumbnails: mapThumbnails(authorThumbs),
-    subCountText:
-      (typeof author === "object" && author !== null ? author.subscriber_count : "") ?? "",
+    authorId: channelId,
+    authorThumbnails,
+    subCountText,
     viewCount: info.basic_info.view_count ?? 0,
     likeCount: info.basic_info.like_count ?? 0,
     publishedText: info.primary_info?.date_text?.text ?? "",
@@ -977,6 +992,48 @@ async function handlePlaylist(playlistId: string, url: URL): Promise<Record<stri
 
 // ------------------------------------------------------------- channel info
 
+// ------------------------------------------------------------ channel profile
+
+function channelHeaderTexts(channel: any): string[] {
+  const texts: string[] = [];
+  const rows = channel?.header?.content?.metadata?.metadata_rows ?? [];
+  for (const row of rows) {
+    for (const part of row.metadata_parts ?? []) {
+      const text = String(part?.text?.text ?? part?.text?.content ?? "");
+      if (text) texts.push(text);
+    }
+  }
+  return texts;
+}
+
+// Resolves a channel's avatar and subscriber label. The parsed video response
+// often exposes only the author name (a plain string), so this backfills the
+// fields the app renders. Cached per channel because it is shared by videos.
+async function getChannelProfile(
+  innertube: Innertube,
+  ucid: string
+): Promise<{ avatars: Thumb[]; subCountText: string }> {
+  if (!ucid) return { avatars: [], subCountText: "" };
+  const cacheKey = `profile:${ucid}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached as { avatars: Thumb[]; subCountText: string };
+
+  try {
+    const channel = await innertube.getChannel(ucid);
+    const headerTexts = channelHeaderTexts(channel);
+    const profile = {
+      avatars: mapThumbnails(channel?.metadata?.avatar),
+      subCountText: headerTexts.find((text) => /subscriber/i.test(text)) ?? ""
+    };
+    if (profile.avatars.length > 0 || profile.subCountText) {
+      cacheSet(cacheKey, profile, 6 * 60 * 60 * 1000);
+    }
+    return profile;
+  } catch (_err) {
+    return { avatars: [], subCountText: "" };
+  }
+}
+
 async function handleChannelInfo(ucid: string, url: URL): Promise<Record<string, unknown>> {
   const region = url.searchParams.get("region") || "US";
   const cacheKey = `channel-info:${ucid}:${region.toUpperCase()}`;
@@ -996,14 +1053,7 @@ async function handleChannelInfo(ucid: string, url: URL): Promise<Record<string,
     );
   }
 
-  const headerTexts: string[] = [];
-  const headerRows = channel?.header?.content?.metadata?.metadata_rows ?? [];
-  for (const row of headerRows) {
-    for (const part of row.metadata_parts ?? []) {
-      const text = String(part?.text?.text ?? part?.text?.content ?? "");
-      if (text) headerTexts.push(text);
-    }
-  }
+  const headerTexts = channelHeaderTexts(channel);
 
   const result = {
     authorId: ucid,
