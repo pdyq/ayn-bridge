@@ -33,55 +33,74 @@ secret embedded in the app or its URLs**. Abuse protection is layered:
 - For a busy public instance, put Cloudflare in front (WAF + edge rate
   limits) and enable budget alerts.
 
-## Deploy on Fly.io (recommended)
+## Hosting
 
-Fly keeps the machine always-on (no serverless cold starts), which matters
-because the BotGuard attestation is expensive and would otherwise re-run on
-every wake. Expect roughly $2–3/month for the smallest machine.
+### Recommended: a residential host + Tailscale Funnel
+
+This is the reliable setup for playback. YouTube bot-gates shared datacenter
+IPs for the player endpoint ("Sign in to confirm you're not a bot"), so a
+home connection is what makes the bridge work without cookies. Tailscale
+Funnel gives it a stable public HTTPS URL without opening ports or exposing
+your home IP.
 
 ```sh
-# 1. One-time: install the Fly CLI and sign in (https://fly.io/docs/flyctl/)
+# 1. Run the bridge (keep it alive; e.g. a launchd service or Docker below)
+WARM_MINTER=1 STREAM_SIGNING_KEY=$(openssl rand -hex 32) deno task start
+
+# 2. One-time: install Tailscale (open-source variant) and sign in
+brew install tailscale
+brew services start tailscale
+tailscale up
+
+# 3. Expose the bridge; prints https://<machine>.<tailnet>.ts.net
+tailscale funnel --bg 8001
+```
+
+Verify: `curl https://<machine>.<tailnet>.ts.net/api/v1/videos/dQw4w9WgXcQ`
+returns streams. Set that URL as KaiTube's **Settings → Bridge → Endpoints →
+Custom** (or as the app's default endpoint).
+
+Keep the host awake and logged in. For an always-on setup, use a Raspberry Pi
+or mini PC with the container and a `--restart unless-stopped` policy:
+
+```sh
+docker build -t kaitube-bridge .
+docker run -d --restart unless-stopped -p 8001:8001 \
+  -e STREAM_SIGNING_KEY=$(openssl rand -hex 32) -e WARM_MINTER=1 kaitube-bridge
+```
+
+### Cloud hosting (Fly.io) — metadata only, playback often gated
+
+Fly keeps a machine always-on (no cold starts), and search, channel,
+playlist, and caption endpoints work fine. The **player endpoint is
+frequently bot-gated on shared cloud IPs**, so video playback may fail
+regardless of PO tokens. Use a residential host for playback.
+
+```sh
 fly auth login
-
-# 2. Edit fly.toml: set your app name and the region closest to you
-#    (app = "kaitube-bridge" must be globally unique — e.g. "kaitube-bridge-xyz").
-
-# 3. Create the app, set a stable stream-signing key, and enable warm start
+# edit fly.toml: unique app name + nearest region
 fly launch --no-deploy
 fly secrets set STREAM_SIGNING_KEY=$(openssl rand -hex 32)
 fly secrets set WARM_MINTER=1
-
-# 4. Deploy
 fly deploy
 ```
 
-Verify: `curl https://<your-app>.fly.dev/api/v1/search?q=rick+astley` returns
-JSON. Then set the KaiTube app's **Settings → Bridge** to
-`https://<your-app>.fly.dev` — no secret path, nothing else to configure.
-
-If the attestation VM runs out of memory (check `fly status`/logs), bump the
-machine: `fly scale memory 1024`.
-
-Note on IPs: Fly runs on shared datacenter IPs. If YouTube starts bot-gating
-your deployment, switch regions or host the container on a home machine /
-VPS instead — the app falls back to Invidious in the meantime.
+`fly scale memory 1024` if the attestation VM runs out of memory.
 
 ### If videos return 403 "Sign in to confirm you're not a bot"
 
-Cloud egress IPs are frequently gated for the player endpoint even though
-search and `/api/v1/stats` keep working. The bridge already retries multiple
-client identities automatically. If videos still fail, in order of effort:
+The bridge retries multiple client identities automatically. If playback
+still fails on a cloud host, in order of effort:
 
-1. **Host it on a residential connection** (home server, mini PC, Raspberry Pi)
-   behind a Cloudflare Tunnel — this is the reliable fix and avoids account
-   risk. Point KaiTube's Bridge endpoint at the tunnel URL.
+1. **Move to a residential host** (above) — the reliable fix, no account risk.
 2. **Sign requests in with a burner YouTube account** (use a throwaway, not
    your main account; account risk is yours):
    ```sh
    fly secrets set YOUTUBE_COOKIE='SID=...; HSID=...; SSID=...; APISID=...; SAPISID=...; __Secure-3PSID=...; __Secure-3PAPISID=...'
    fly deploy
    ```
-   Copy the full `Cookie` header from a logged-in youtube.com session.
+   Copy the full `Cookie` header from a logged-in youtube.com session; expect
+   to refresh it periodically as cookies expire.
 3. **Try another Fly region** (different egress IPs): `fly regions list`,
    then move the machine, e.g. `fly scale count 0 --region sin` and
    `fly scale count 1 --region sjc`.
@@ -144,17 +163,9 @@ the container from a residential connection / VPS you control. Search and
 
 ## Other hosts
 
-- **Any VM** (GCP e2-micro Always Free, Oracle A1, a home machine): run the
-  container with Docker and put an HTTPS reverse proxy (Caddy) in front:
-
-  ```sh
-  docker build -t kaitube-bridge .
-  docker run -d --restart unless-stopped -p 8001:8001 \
-    -e STREAM_SIGNING_KEY=$(openssl rand -hex 32) -e WARM_MINTER=1 kaitube-bridge
-  ```
-
-- **Render free tier** works but sleeps after 15 idle minutes and wakes on a
-  0.1 CPU, so the first video after each wake re-runs the attestation slowly.
+- **Render free tier** works for metadata but sleeps after 15 idle minutes and
+  wakes on a 0.1 CPU, so the first video after each wake re-runs the
+  attestation slowly. Playback is subject to the same cloud-IP gating as Fly.
 - **Deno Deploy** is not recommended: it is being sunset in April 2027, and
   its short-lived isolates re-run the attestation constantly.
 - **Cloudflare Workers** cannot run this workload (jsdom/`new Function`).
