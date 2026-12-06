@@ -19,7 +19,7 @@ import { buildURL, getHeaders, parseLooseJSON, USER_AGENT } from "bgutils-js/uti
 import { JSDOM } from "jsdom";
 import type { WebPoSignalOutput } from "bgutils-js/shared-types";
 
-const BRIDGE_VERSION = "1.2.0";
+const BRIDGE_VERSION = "1.2.1";
 const PORT = parseInt(Deno.env.get("PORT") || "8001", 10);
 const REQUEST_KEY = "O43z0dpjhgX20SCx4KAo";
 
@@ -700,6 +700,15 @@ function commentsPayload(
   return payload;
 }
 
+function commentsUnavailable(err: any): boolean {
+  const message = String(err?.message || "").toLowerCase();
+  return (
+    message.includes("comments page did not have any content") ||
+    message.includes("comments are disabled") ||
+    message.includes("comments disabled")
+  );
+}
+
 async function handleComments(
   videoId: string,
   url: URL
@@ -739,6 +748,11 @@ async function handleComments(
     try {
       page = await innertube.getComments(videoId, sort);
     } catch (err: any) {
+      // Some videos have no comments panel at all (disabled, live, or
+      // unavailable). That is an empty list, not a server failure.
+      if (commentsUnavailable(err)) {
+        return commentsPayload(videoId, null, "");
+      }
       evictSession(region, err);
       throw new BridgeError(
         statusForError(err),
