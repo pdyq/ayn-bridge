@@ -132,7 +132,7 @@ Same shapes as Invidious, CORS `*` on every response.
 | Endpoint | Description |
 | --- | --- |
 | `GET /` or `GET /api/v1/stats` | Health probe (exempt from rate limits) |
-| `GET /api/v1/search?q=&page=&region=` | Video/channel search |
+| `GET /api/v1/search?q=&page=&region=&type=all\|video\|channel` | Video/channel search (optional type filter) |
 | `GET /api/v1/comments/{id}?sort_by=top\|new&continuation=&region=` | Top-level comments, paged (~20 per page) |
 | `GET /api/v1/videos/{id}?region=` | Detail, related, progressive + audio streams with signed `proxyUrl`s |
 | `GET /api/v1/latest_version?id=&itag=&exp=&sig=` | Stream proxy: deciphered googlevideo passthrough with HTTP Range support (signed URLs only) |

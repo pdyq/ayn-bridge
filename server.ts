@@ -19,7 +19,7 @@ import { buildURL, getHeaders, parseLooseJSON, USER_AGENT } from "bgutils-js/uti
 import { JSDOM } from "jsdom";
 import type { WebPoSignalOutput } from "bgutils-js/shared-types";
 
-const BRIDGE_VERSION = "1.1.0";
+const BRIDGE_VERSION = "1.2.0";
 const PORT = parseInt(Deno.env.get("PORT") || "8001", 10);
 const REQUEST_KEY = "O43z0dpjhgX20SCx4KAo";
 
@@ -607,15 +607,17 @@ async function handleSearch(url: URL): Promise<Record<string, unknown>> {
   if (!q) return [] as unknown as Record<string, unknown>;
   const page = Math.max(1, parseInt(url.searchParams.get("page") || "1", 10) || 1);
   const region = url.searchParams.get("region") || "US";
+  const typeRaw = (url.searchParams.get("type") || "all").toLowerCase();
+  const type = typeRaw === "video" || typeRaw === "channel" ? typeRaw : "all";
 
-  const cacheKey = `search:${q}:${page}:${region.toUpperCase()}`;
+  const cacheKey = `search:${q}:${page}:${region.toUpperCase()}:${type}`;
   const cached = cacheGet(cacheKey);
   if (cached) return cached as Record<string, unknown>;
 
   const innertube = await getInnertube(region);
   let search: any;
   try {
-    search = await innertube.search(q);
+    search = await innertube.search(q, type === "all" ? undefined : { type });
   } catch (err: any) {
     evictSession(region, err);
     throw new BridgeError(statusForError(err), String(err?.message || "Search failed"));
