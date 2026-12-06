@@ -19,14 +19,34 @@ import { buildURL, getHeaders, parseLooseJSON, USER_AGENT } from "bgutils-js/uti
 import { JSDOM } from "jsdom";
 import type { WebPoSignalOutput } from "bgutils-js/shared-types";
 
-const BRIDGE_VERSION = "1.0.0";
+const BRIDGE_VERSION = "1.1.0";
 const PORT = parseInt(Deno.env.get("PORT") || "8001", 10);
 const REQUEST_KEY = "O43z0dpjhgX20SCx4KAo";
 
-// Optional shared secret. When set, every route except the health endpoints
-// must be requested as /<secret>/api/v1/... — a path prefix rather than a
-// header, because KaiOS <audio>/<video> sources cannot send custom headers.
-const BRIDGE_SECRET = (Deno.env.get("BRIDGE_SECRET") || "").trim();
+// ------------------------------------------------------------ abuse controls
+// This bridge is a public service: there are no shared secrets or user
+// credentials anywhere. Protection comes from per-IP rate limits, a global
+// concurrency cap, and short-lived signed stream-proxy URLs.
+
+// Token buckets per client IP. Defaults are generous because mobile carriers
+// put many users behind a few NAT IPs.
+const RATE_LIMIT_PER_MIN = Number(Deno.env.get("RATE_LIMIT_PER_MIN") || 240);
+const STREAM_RATE_LIMIT_PER_MIN = Number(
+  Deno.env.get("STREAM_RATE_LIMIT_PER_MIN") || 40
+);
+const RATE_BUCKETS_LIMIT = 5000;
+
+// Caps simultaneous YouTube work to protect the machine and the shared
+// YouTube IP reputation.
+const MAX_CONCURRENT = Number(Deno.env.get("MAX_CONCURRENT") || 8);
+
+// Signing key for stream-proxy URLs. Stable across restarts when set;
+// otherwise a random per-boot key (old URLs die with the restart, which is
+// fine because the app re-fetches video data on demand).
+const STREAM_SIGNING_KEY =
+  Deno.env.get("STREAM_SIGNING_KEY") ||
+  crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
+const STREAM_URL_TTL_MS = 6 * 60 * 60 * 1000;
 
 Log.setLevel(Log.Level.NONE);
 
@@ -82,7 +102,7 @@ function evictSession(region: string, err: unknown) {
 // ------------------------------------------------------------ response cache
 
 const responseCache = new Map<string, { ts: number; ttl: number; payload: unknown }>();
-const RESPONSE_CACHE_LIMIT = 200;
+const RESPONSE_CACHE_LIMIT = 1000;
 
 function cacheGet(key: string): unknown | null {
   const entry = responseCache.get(key);
@@ -100,6 +120,106 @@ function cacheSet(key: string, payload: unknown, ttl: number): void {
     const oldest = responseCache.keys().next().value;
     if (oldest !== undefined) responseCache.delete(oldest);
   }
+}
+
+// ---------------------------------------------------------------- rate limit
+
+type RateBucket = { tokens: number; updated: number };
+const rateBuckets = new Map<string, RateBucket>();
+
+function takeToken(key: string, perMin: number): boolean {
+  const now = Date.now();
+  const refillPerMs = perMin / 60000;
+  let bucket = rateBuckets.get(key);
+  if (!bucket) {
+    bucket = { tokens: perMin, updated: now };
+    rateBuckets.set(key, bucket);
+  }
+  bucket.tokens = Math.min(perMin, bucket.tokens + (now - bucket.updated) * refillPerMs);
+  bucket.updated = now;
+  if (bucket.tokens < 1) return false;
+  bucket.tokens -= 1;
+  return true;
+}
+
+function pruneRateBuckets() {
+  if (rateBuckets.size <= RATE_BUCKETS_LIMIT) return;
+  const overflow = rateBuckets.size - Math.floor(RATE_BUCKETS_LIMIT / 2);
+  let removed = 0;
+  for (const key of rateBuckets.keys()) {
+    if (removed >= overflow) break;
+    rateBuckets.delete(key);
+    removed++;
+  }
+}
+
+// -------------------------------------------------------------- concurrency
+
+let activeWork = 0;
+
+async function withWorkSlot<T>(fn: () => Promise<T>): Promise<T | Response> {
+  if (activeWork >= MAX_CONCURRENT) {
+    return new Response(
+      JSON.stringify({ error: "The bridge is busy. Try again shortly." }),
+      {
+        status: 503,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Retry-After": "2"
+        }
+      }
+    );
+  }
+  activeWork++;
+  try {
+    return await fn();
+  } finally {
+    activeWork--;
+  }
+}
+
+// ---------------------------------------------------------------- stream sig
+
+let signingKeyPromise: Promise<CryptoKey> | null = null;
+
+function getSigningKey(): Promise<CryptoKey> {
+  if (!signingKeyPromise) {
+    signingKeyPromise = crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(STREAM_SIGNING_KEY),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign", "verify"]
+    );
+  }
+  return signingKeyPromise;
+}
+
+async function signStreamUrl(videoId: string, itag: number, expSec: number): Promise<string> {
+  const key = await getSigningKey();
+  const data = new TextEncoder().encode(`${videoId}|${itag}|${expSec}`);
+  const signature = await crypto.subtle.sign("HMAC", key, data);
+  const hex = Array.from(new Uint8Array(signature))
+    .slice(0, 16)
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+  return hex;
+}
+
+async function verifyStreamSig(
+  videoId: string,
+  itag: number,
+  expSec: number,
+  provided: string
+): Promise<boolean> {
+  if (!provided || !expSec) return false;
+  const expected = await signStreamUrl(videoId, itag, expSec);
+  if (expected.length !== provided.length) return false;
+  let mismatch = 0;
+  for (let i = 0; i < expected.length; i++) {
+    mismatch |= expected.charCodeAt(i) ^ provided.charCodeAt(i);
+  }
+  return mismatch === 0;
 }
 
 // ------------------------------------------------------------------ PO token
@@ -441,6 +561,10 @@ async function handleSearch(url: URL): Promise<Record<string, unknown>> {
   const page = Math.max(1, parseInt(url.searchParams.get("page") || "1", 10) || 1);
   const region = url.searchParams.get("region") || "US";
 
+  const cacheKey = `search:${q}:${page}:${region.toUpperCase()}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached as Record<string, unknown>;
+
   const innertube = await getInnertube(region);
   let search: any;
   try {
@@ -463,7 +587,9 @@ async function handleSearch(url: URL): Promise<Record<string, unknown>> {
     const video = mapVideo(node);
     if (video) items.push(video);
   }
-  return items as unknown as Record<string, unknown>;
+  const result = items as unknown as Record<string, unknown>;
+  cacheSet(cacheKey, result, 3 * 60 * 1000);
+  return result;
 }
 
 async function getVideoPayload(videoId: string, region: string): Promise<Record<string, unknown>> {
@@ -567,6 +693,17 @@ async function buildVideoPayload(videoId: string, region: string): Promise<Recor
 
   const adaptiveFormats = await buildStreams([rawYtm].filter(Boolean), player, "audio");
 
+  // Attach a short-lived signed proxy URL to every stream. The signature is a
+  // per-video capability token (videoId|itag|exp, HMAC), not a shared secret:
+  // it expires, is scoped to one format, and nothing like it ships in the app.
+  const streamExpSec = Math.floor((Date.now() + STREAM_URL_TTL_MS) / 1000);
+  for (const stream of [...formatStreams, ...adaptiveFormats]) {
+    const itag = Number(stream.itag) || 0;
+    stream.proxyUrl =
+      `/api/v1/latest_version?id=${encodeURIComponent(videoId)}` +
+      `&itag=${itag}&exp=${streamExpSec}&sig=${await signStreamUrl(videoId, itag, streamExpSec)}`;
+  }
+
   const recommended: Record<string, unknown>[] = [];
   for (const node of info.watch_next_feed ?? []) {
     const video = mapVideo(node);
@@ -617,6 +754,16 @@ async function handleStreamProxy(url: URL, request: Request): Promise<Response> 
   if (!videoId || !itag) {
     return json({ error: "Missing id or itag" }, 400);
   }
+
+  const expSec = parseInt(url.searchParams.get("exp") || "0", 10);
+  const sig = (url.searchParams.get("sig") || "").trim();
+  if (!(await verifyStreamSig(videoId, itag, expSec, sig))) {
+    return json({ error: "Invalid or expired stream URL" }, 403);
+  }
+  if (Date.now() / 1000 > expSec) {
+    return json({ error: "Stream URL expired" }, 403);
+  }
+
   const region = url.searchParams.get("region") || "US";
 
   let payload: Record<string, unknown>;
@@ -707,6 +854,10 @@ async function handleTrending(url: URL): Promise<Response> {
 
 async function handlePlaylist(playlistId: string, url: URL): Promise<Record<string, unknown>> {
   const region = url.searchParams.get("region") || "US";
+  const cacheKey = `playlist:${playlistId}:${region.toUpperCase()}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached as Record<string, unknown>;
+
   const innertube = await getInnertube(region);
 
   let playlist: any;
@@ -726,19 +877,25 @@ async function handlePlaylist(playlistId: string, url: URL): Promise<Record<stri
     if (video) items.push(video);
   }
 
-  return {
+  const result = {
     title: playlist.info?.title ?? "",
     author: playlist.info?.author?.name ?? "",
     authorId: playlist.info?.author?.id ?? "",
     videoCount: playlist.info?.total_items ?? items.length,
     videos: items
   };
+  cacheSet(cacheKey, result, 15 * 60 * 1000);
+  return result;
 }
 
 // ------------------------------------------------------------- channel info
 
 async function handleChannelInfo(ucid: string, url: URL): Promise<Record<string, unknown>> {
   const region = url.searchParams.get("region") || "US";
+  const cacheKey = `channel-info:${ucid}:${region.toUpperCase()}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached as Record<string, unknown>;
+
   const innertube = await getInnertube(region);
 
   let channel: any;
@@ -761,7 +918,7 @@ async function handleChannelInfo(ucid: string, url: URL): Promise<Record<string,
     }
   }
 
-  return {
+  const result = {
     authorId: ucid,
     author:
       channel.metadata?.title ??
@@ -778,12 +935,19 @@ async function handleChannelInfo(ucid: string, url: URL): Promise<Record<string,
     // The new channel UI no longer ships banner art in this response.
     banner: []
   };
+  cacheSet(cacheKey, result, 30 * 60 * 1000);
+  return result;
 }
 
 // ---------------------------------------------------------------- captions
 
 async function handleCaptions(videoId: string, url: URL): Promise<Record<string, unknown>> {
   const region = url.searchParams.get("region") || "US";
+  const lang = (url.searchParams.get("lang") || "").trim();
+  const cacheKey = `captions:${videoId}:${lang || "tracks"}:${region.toUpperCase()}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached as Record<string, unknown>;
+
   const innertube = await getInnertube(region);
 
   let info: any;
@@ -806,9 +970,10 @@ async function handleCaptions(videoId: string, url: URL): Promise<Record<string,
     is_auto: track.kind === "asr"
   }));
 
-  const lang = (url.searchParams.get("lang") || "").trim();
   if (!lang) {
-    return { videoId, caption_tracks: tracks };
+    const result = { videoId, caption_tracks: tracks };
+    cacheSet(cacheKey, result, 30 * 60 * 1000);
+    return result;
   }
 
   const track = (info.captions?.caption_tracks ?? []).find(
@@ -824,7 +989,9 @@ async function handleCaptions(videoId: string, url: URL): Promise<Record<string,
   }
 
   const cues = await fetchCaptionCues(baseUrl, lang);
-  return { videoId, language: lang, cues };
+  const result = { videoId, language: lang, cues };
+  cacheSet(cacheKey, result, 24 * 60 * 60 * 1000);
+  return result;
 }
 
 // The get_transcript InnerTube endpoint is blocked for anonymous sessions,
@@ -895,6 +1062,10 @@ function decodeXml(text: string): string {
 
 async function handleChannel(ucid: string, url: URL): Promise<Record<string, unknown>[]> {
   const region = url.searchParams.get("region") || "US";
+  const cacheKey = `channel-latest:${ucid}:${region.toUpperCase()}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached as Record<string, unknown>[];
+
   const innertube = await getInnertube(region);
 
   let channel;
@@ -911,6 +1082,7 @@ async function handleChannel(ucid: string, url: URL): Promise<Record<string, unk
     const video = mapVideo(node, channelName);
     if (video) items.push(video);
   }
+  cacheSet(cacheKey, items, 5 * 60 * 1000);
   return items;
 }
 
@@ -1041,25 +1213,19 @@ function withCors(response: Response): Response {
   return new Response(response.body, { status: response.status, headers });
 }
 
-// With BRIDGE_SECRET set, strip the /<secret> prefix; health endpoints stay
-// public so platform health checks work without credentials.
-function authorizedPath(pathname: string): string | null {
-  if (!BRIDGE_SECRET) return pathname;
-  if (pathname === "/" || pathname === "/api/v1/stats" || pathname === "/health") {
-    return pathname;
+function clientIp(request: Request, info: Deno.ServeHandlerInfo): string {
+  const flyIp = request.headers.get("fly-client-ip");
+  if (flyIp) return flyIp.trim();
+  const forwarded = request.headers.get("x-forwarded-for");
+  if (forwarded) {
+    const first = forwarded.split(",")[0].trim();
+    if (first) return first;
   }
-  const prefix = `/${BRIDGE_SECRET}`;
-  if (pathname === prefix) return "/";
-  if (pathname.startsWith(`${prefix}/`)) return pathname.slice(prefix.length);
-  return null;
+  const remote = info.remoteAddr as Deno.NetAddr | undefined;
+  return remote?.hostname || "unknown";
 }
 
-function redactPath(pathname: string): string {
-  if (BRIDGE_SECRET) return pathname.replace(`/${BRIDGE_SECRET}/`, "/<secret>/");
-  return pathname;
-}
-
-Deno.serve({ port: PORT }, async (request: Request) => {
+Deno.serve({ port: PORT }, async (request: Request, info: Deno.ServeHandlerInfo) => {
   const startedAt = Date.now();
   let response: Response;
 
@@ -1067,53 +1233,67 @@ Deno.serve({ port: PORT }, async (request: Request) => {
     response = withCors(new Response(null, { status: 204 }));
   } else {
     const url = new URL(request.url);
-    const pathname = authorizedPath(url.pathname);
+    const pathname = url.pathname;
+    const ip = clientIp(request, info);
 
-    if (pathname === null) {
-      response = withCors(json({ error: "Unauthorized" }, 401));
-    } else if (pathname === "/") {
-      response = withCors(json({ ok: true, service: "kaitube-bridge", version: BRIDGE_VERSION }));
-    } else if (pathname === "/health" || pathname === "/api/v1/stats") {
+    const isStreamProxy = pathname === "/api/v1/latest_version";
+    const isHealth =
+      pathname === "/" || pathname === "/health" || pathname === "/api/v1/stats";
+
+    if (!isHealth) {
+      const bucketKey = `${ip}:${isStreamProxy ? "stream" : "api"}`;
+      const perMin = isStreamProxy ? STREAM_RATE_LIMIT_PER_MIN : RATE_LIMIT_PER_MIN;
+      if (!takeToken(bucketKey, perMin)) {
+        response = withCors(
+          json({ error: "Too many requests. Try again shortly." }, 429)
+        );
+        response.headers.set("Retry-After", "30");
+        pruneRateBuckets();
+        console.error(`[req] ${request.method} ${pathname} ${response.status} ${Date.now() - startedAt}ms ip=${ip}`);
+        return response;
+      }
+      pruneRateBuckets();
+    }
+
+    if (isHealth) {
       response = withCors(
         json({ ok: true, software: { name: "kaitube-bridge", version: BRIDGE_VERSION } })
       );
     } else {
-      url.pathname = pathname;
       try {
-        if (pathname === "/api/v1/search") {
-          response = withCors(json(await handleSearch(url)));
-        } else if (pathname === "/api/v1/trending") {
-          response = withCors(await handleTrending(url));
-        } else if (pathname === "/api/v1/latest_version") {
-          response = withCors(await handleStreamProxy(url, request));
-        } else {
+        const workResult = await withWorkSlot(async () => {
+          if (pathname === "/api/v1/search") {
+            return json(await handleSearch(url));
+          }
+          if (pathname === "/api/v1/trending") {
+            return await handleTrending(url);
+          }
+          if (pathname === "/api/v1/latest_version") {
+            return await handleStreamProxy(url, request);
+          }
           const videoMatch = /^\/api\/v1\/videos\/([A-Za-z0-9_-]+)$/.exec(pathname);
           if (videoMatch) {
-            response = withCors(json(await handleVideo(videoMatch[1], url)));
-          } else {
-            const playlistMatch = /^\/api\/v1\/playlists\/([A-Za-z0-9_-]+)$/.exec(pathname);
-            if (playlistMatch) {
-              response = withCors(json(await handlePlaylist(playlistMatch[1], url)));
-            } else {
-              const captionsMatch = /^\/api\/v1\/captions\/([A-Za-z0-9_-]+)$/.exec(pathname);
-              if (captionsMatch) {
-                response = withCors(json(await handleCaptions(captionsMatch[1], url)));
-              } else {
-                const channelLatestMatch = /^\/api\/v1\/channels\/([A-Za-z0-9_-]+)\/latest$/.exec(pathname);
-                if (channelLatestMatch) {
-                  response = withCors(json(await handleChannel(channelLatestMatch[1], url)));
-                } else {
-                  const channelMatch = /^\/api\/v1\/channels\/([A-Za-z0-9_-]+)$/.exec(pathname);
-                  if (channelMatch) {
-                    response = withCors(json(await handleChannelInfo(channelMatch[1], url)));
-                  } else {
-                    response = withCors(json({ error: "Not found" }, 404));
-                  }
-                }
-              }
-            }
+            return json(await handleVideo(videoMatch[1], url));
           }
-        }
+          const playlistMatch = /^\/api\/v1\/playlists\/([A-Za-z0-9_-]+)$/.exec(pathname);
+          if (playlistMatch) {
+            return json(await handlePlaylist(playlistMatch[1], url));
+          }
+          const captionsMatch = /^\/api\/v1\/captions\/([A-Za-z0-9_-]+)$/.exec(pathname);
+          if (captionsMatch) {
+            return json(await handleCaptions(captionsMatch[1], url));
+          }
+          const channelLatestMatch = /^\/api\/v1\/channels\/([A-Za-z0-9_-]+)\/latest$/.exec(pathname);
+          if (channelLatestMatch) {
+            return json(await handleChannel(channelLatestMatch[1], url));
+          }
+          const channelMatch = /^\/api\/v1\/channels\/([A-Za-z0-9_-]+)$/.exec(pathname);
+          if (channelMatch) {
+            return json(await handleChannelInfo(channelMatch[1], url));
+          }
+          return json({ error: "Not found" }, 404);
+        });
+        response = withCors(workResult instanceof Response ? workResult : workResult);
       } catch (err: any) {
         const status = err instanceof BridgeError ? err.status : 500;
         console.error("[bridge]", status, err?.message || err);
@@ -1123,7 +1303,7 @@ Deno.serve({ port: PORT }, async (request: Request) => {
   }
 
   const elapsedMs = Date.now() - startedAt;
-  console.error(`[req] ${request.method} ${redactPath(new URL(request.url).pathname)} ${response.status} ${elapsedMs}ms`);
+  console.error(`[req] ${request.method} ${new URL(request.url).pathname} ${response.status} ${elapsedMs}ms ip=${clientIp(request, info)}`);
   return response;
 });
 

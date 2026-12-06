@@ -1,6 +1,6 @@
 # KaiTube Bridge
 
-A tiny personal backend for the [KaiTube](https://github.com/pdyq/KaiTube)
+A small public backend for the [KaiTube](https://github.com/pdyq/KaiTube)
 KaiOS app. It talks to YouTube's private InnerTube API the way NewPipe does —
 directly, with a real client identity, PO tokens minted server-side via
 BotGuard — and exposes an Invidious-shaped JSON surface.
@@ -8,8 +8,30 @@ BotGuard — and exposes an Invidious-shaped JSON surface.
 KaiTube uses the bridge as its primary backend when a Bridge URL is set in
 Settings; public Invidious rotation remains the automatic fallback.
 
-> **Not affiliated with Google or YouTube. For personal use.** Review the
-> source and the underlying libraries before deploying.
+> **Not affiliated with Google or YouTube.** Review the source and the
+> underlying libraries before deploying.
+
+## Security model (no shared secrets)
+
+This bridge is a public service: there are **no credentials and nothing
+secret embedded in the app or its URLs**. Abuse protection is layered:
+
+- **Per-IP token buckets** on all API routes, with a tighter bucket for the
+  stream proxy. Defaults (`RATE_LIMIT_PER_MIN=240`,
+  `STREAM_RATE_LIMIT_PER_MIN=40`) are generous because mobile carriers put
+  many users behind a few NAT IPs; tune per environment.
+- **Global concurrency cap** (`MAX_CONCURRENT`, default 8) around all YouTube
+  work, so one 512 MB machine and your YouTube IP stay alive under load;
+  excess requests get `503` + `Retry-After`.
+- **Short-lived signed stream URLs**: each stream in `/api/v1/videos/{id}`
+  carries a relative `proxyUrl` with `exp` and an HMAC `sig` over
+  `videoId|itag|exp` (6 h TTL). The proxy rejects missing/tampered/expired
+  signatures with `403`. The signature is a per-video capability token, not a
+  credential, and it is never stored in the app — it is issued per request.
+  Set `STREAM_SIGNING_KEY` (a random 64-hex string) so signatures survive
+  restarts; otherwise a random per-boot key is used.
+- For a busy public instance, put Cloudflare in front (WAF + edge rate
+  limits) and enable budget alerts.
 
 ## Deploy on Fly.io (recommended)
 
@@ -24,18 +46,18 @@ fly auth login
 # 2. Edit fly.toml: set your app name and the region closest to you
 #    (app = "kaitube-bridge" must be globally unique — e.g. "kaitube-bridge-xyz").
 
-# 3. Create the app and set the shared secret (generate one: openssl rand -hex 16)
+# 3. Create the app, set a stable stream-signing key, and enable warm start
 fly launch --no-deploy
-fly secrets set BRIDGE_SECRET=<your-secret>
+fly secrets set STREAM_SIGNING_KEY=$(openssl rand -hex 32)
 fly secrets set WARM_MINTER=1
 
 # 4. Deploy
 fly deploy
 ```
 
-Verify: `curl https://<your-app>.fly.dev/<secret>/api/v1/search?q=rick+astley`
-returns JSON, while the same URL without `<secret>` returns 401. Then set the
-KaiTube app's **Settings → Bridge** to `https://<your-app>.fly.dev/<secret>`.
+Verify: `curl https://<your-app>.fly.dev/api/v1/search?q=rick+astley` returns
+JSON. Then set the KaiTube app's **Settings → Bridge** to
+`https://<your-app>.fly.dev` — no secret path, nothing else to configure.
 
 If the attestation VM runs out of memory (check `fly status`/logs), bump the
 machine: `fly scale memory 1024`.
@@ -51,34 +73,26 @@ combination proven to run BotGuard under Deno.
 
 ```sh
 deno task start
-# listening on http://localhost:8001, no auth
-```
-
-With a secret and warm start:
-
-```sh
-BRIDGE_SECRET=testsecret WARM_MINTER=1 deno task start
+# listening on http://localhost:8001
 ```
 
 Test the endpoints:
 
 ```sh
 curl http://localhost:8001/api/v1/stats
-curl "http://localhost:8001/testsecret/api/v1/search?q=rick+astley"
+curl "http://localhost:8001/api/v1/search?q=rick+astley"
 ```
 
 ## API
 
-Same shapes as Invidious, CORS `*` on every response. When `BRIDGE_SECRET` is
-set, every route except the health endpoints must carry the secret as the
-first path segment (`/<secret>/api/v1/...`).
+Same shapes as Invidious, CORS `*` on every response.
 
 | Endpoint | Description |
 | --- | --- |
-| `GET /` or `GET /api/v1/stats` | Health probe (always public) |
+| `GET /` or `GET /api/v1/stats` | Health probe (exempt from rate limits) |
 | `GET /api/v1/search?q=&page=&region=` | Video/channel search |
-| `GET /api/v1/videos/{id}?region=` | Detail, related, progressive + audio streams |
-| `GET /api/v1/latest_version?id=&itag=&region=` | Stream proxy: deciphered googlevideo passthrough with HTTP Range support |
+| `GET /api/v1/videos/{id}?region=` | Detail, related, progressive + audio streams with signed `proxyUrl`s |
+| `GET /api/v1/latest_version?id=&itag=&exp=&sig=` | Stream proxy: deciphered googlevideo passthrough with HTTP Range support (signed URLs only) |
 | `GET /api/v1/trending?region=` | Trending; returns 501 while YouTube rejects anonymous trending requests |
 | `GET /api/v1/playlists/{id}` | Playlist metadata + video items |
 | `GET /api/v1/channels/{ucid}` | Channel metadata (title, avatar, subscribers, video count, description) |
@@ -91,8 +105,9 @@ first path segment (`/<secret>/api/v1/...`).
 - PO tokens are minted per video; the minter re-attests automatically when the
   integrity token nears expiry or a mint fails.
 - Sessions are evicted and recreated when YouTube answers with bot-check errors.
-- `/api/v1/videos/{id}` responses are cached in memory for 15 minutes, so
-  proxy requests and repeat opens are fast.
+- Responses are cached in memory: videos 15 min, search 3 min, channel feeds
+  5 min, channel info 30 min, playlists 15 min, captions 30 min, transcripts
+  24 h — so repeated traffic across users stays cheap for YouTube and the app.
 - `WARM_MINTER=1` runs the attestation at boot so the first request is fast.
 
 ## Other hosts
@@ -103,7 +118,7 @@ first path segment (`/<secret>/api/v1/...`).
   ```sh
   docker build -t kaitube-bridge .
   docker run -d --restart unless-stopped -p 8001:8001 \
-    -e BRIDGE_SECRET=<secret> -e WARM_MINTER=1 kaitube-bridge
+    -e STREAM_SIGNING_KEY=$(openssl rand -hex 32) -e WARM_MINTER=1 kaitube-bridge
   ```
 
 - **Render free tier** works but sleeps after 15 idle minutes and wakes on a
@@ -120,10 +135,10 @@ When YouTube changes and videos start failing, bump the pins in `deno.json`
 
 ## Privacy
 
-The bridge makes requests to YouTube on your behalf from wherever you host
-it. It keeps no database and only logs request lines (secret redacted) to
-stderr. The KaiOS app stores only your settings, follows, feed cache, and
-watch history on the device.
+The bridge makes requests to YouTube on behalf of your users from wherever
+you host it. It keeps no database and only logs request lines (method, path,
+status, latency, client IP) to stderr. The KaiOS app stores only its own
+settings, follows, feed cache, and watch history on the device.
 
 ## License
 
