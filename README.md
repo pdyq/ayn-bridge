@@ -1,11 +1,11 @@
-# KaiTube Bridge
+# Ayn Bridge
 
-A small public backend for the [KaiTube](https://github.com/pdyq/KaiTube)
+A small public backend for the [Ayn](https://github.com/pdyq/Ayn)
 KaiOS app. It talks to YouTube's private InnerTube API the way NewPipe does:
 directly, with a real client identity, PO tokens minted server-side via
 BotGuard, and exposes an Invidious-shaped JSON surface.
 
-KaiTube uses the bridge as its primary backend when a Bridge URL is set in
+Ayn uses the bridge as its primary backend when a Bridge URL is set in
 Settings; public Invidious rotation remains the automatic fallback.
 
 > **Not affiliated with Google or YouTube.** Review the source and the
@@ -62,26 +62,26 @@ WARM_MINTER=1 STREAM_SIGNING_KEY=$(openssl rand -hex 32) deno task start
 #    Dashboard flow: dash.cloudflare.com -> Networking -> Tunnels
 brew install cloudflared
 cloudflared tunnel login
-cloudflared tunnel create kaitube-bridge
-cloudflared tunnel route dns kaitube-bridge kaitube-bridge.example.com
+cloudflared tunnel create ayn-bridge
+cloudflared tunnel route dns ayn-bridge ayn-bridge.example.com
 
 # 3. Run it (or install it as a service)
-cloudflared tunnel --config ~/.cloudflared/config.yml run kaitube-bridge
+cloudflared tunnel --config ~/.cloudflared/config.yml run ayn-bridge
 ```
 
 `~/.cloudflared/config.yml`:
 
 ```yaml
-tunnel: kaitube-bridge
+tunnel: ayn-bridge
 credentials-file: /Users/you/.cloudflared/<UUID>.json
 ingress:
-  - hostname: kaitube-bridge.example.com
+  - hostname: ayn-bridge.example.com
     service: http://127.0.0.1:8001
   - service: http_status:404
 ```
 
-Verify: `curl https://kaitube-bridge.example.com/api/v1/videos/dQw4w9WgXcQ`
-returns streams. Set that URL as KaiTube's default endpoint or a Custom one.
+Verify: `curl https://ayn-bridge.example.com/api/v1/videos/dQw4w9WgXcQ`
+returns streams. Set that URL as Ayn's default endpoint or a Custom one.
 
 Add a WAF rate-limiting rule for `/api/v1/latest_version*` and a looser one for
 `/api/*`; the bridge's own buckets are the backstop. Cloudflare sets
@@ -93,9 +93,9 @@ Keep the host awake and logged in. For an always-on setup, use a Raspberry Pi
 or mini PC with the container and a `--restart unless-stopped` policy:
 
 ```sh
-docker build -t kaitube-bridge .
+docker build -t ayn-bridge .
 docker run -d --restart unless-stopped -p 8001:8001 \
-  -e STREAM_SIGNING_KEY=$(openssl rand -hex 32) -e WARM_MINTER=1 kaitube-bridge
+  -e STREAM_SIGNING_KEY=$(openssl rand -hex 32) -e WARM_MINTER=1 ayn-bridge
 ```
 
 The image sets `HOST=0.0.0.0` so the container's proxy can reach the bridge.

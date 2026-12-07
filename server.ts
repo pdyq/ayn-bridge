@@ -1,13 +1,13 @@
 /**
- * KaiTube Bridge: a tiny personal backend that talks to YouTube's private
+ * Ayn Bridge: a tiny personal backend that talks to YouTube's private
  * InnerTube API the same way NewPipe does, and exposes an Invidious-shaped
- * JSON surface for the KaiTube KaiOS app.
+ * JSON surface for the Ayn KaiOS app.
  *
  * Run locally:
  *   deno run --allow-net --allow-env --allow-read bridge/server.ts
  *
  * Deploy on a VPS, in a container, or at home behind a tunnel (see
- * bridge/README.md). Point the KaiTube app's Settings -> Bridge at the URL.
+ * bridge/README.md). Point the Ayn app's Settings -> Bridge at the URL.
  * Invidious stays the fallback.
  *
  * NOT affiliated with YouTube. For personal use.
@@ -20,7 +20,7 @@ import { buildURL, getHeaders, parseLooseJSON, USER_AGENT } from "bgutils-js/uti
 import { JSDOM } from "jsdom";
 import type { WebPoSignalOutput } from "bgutils-js/shared-types";
 
-const BRIDGE_VERSION = "1.2.2";
+const BRIDGE_VERSION = "1.2.3";
 const PORT = parseInt(Deno.env.get("PORT") || "8001", 10);
 // Bind loopback by default: the bridge is meant to sit behind a local proxy
 // (cloudflared, nginx, or a container) that supplies the client IP. Set
@@ -1584,7 +1584,7 @@ Deno.serve({ port: PORT, hostname: HOST }, async (request: Request, info: Deno.S
 
     if (isHealth) {
       response = withCors(
-        json({ ok: true, software: { name: "kaitube-bridge", version: BRIDGE_VERSION } })
+        json({ ok: true, software: { name: "ayn-bridge", version: BRIDGE_VERSION } })
       );
     } else {
       try {
@@ -1644,7 +1644,7 @@ if (Deno.env.get("WARM_MINTER") === "1") {
   });
 }
 
-console.error(`[bridge] KaiTube bridge v${BRIDGE_VERSION} listening on ${HOST}:${PORT}`);
+console.error(`[bridge] Ayn bridge v${BRIDGE_VERSION} listening on ${HOST}:${PORT}`);
 console.error(
   `[bridge] cookie auth: ${YOUTUBE_COOKIE ? "enabled" : "disabled"}`
 );

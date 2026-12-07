@@ -1,5 +1,5 @@
-# KaiTube bridge deployment. Adjust app name and region before deploying.
-app = "kaitube-bridge-pdyq"
+# Ayn bridge deployment. Adjust app name and region before deploying.
+app = "ayn-bridge-pdyq"
 primary_region = "sin"
 
 [build]
