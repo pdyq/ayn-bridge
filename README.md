@@ -1,9 +1,9 @@
 # KaiTube Bridge
 
 A small public backend for the [KaiTube](https://github.com/pdyq/KaiTube)
-KaiOS app. It talks to YouTube's private InnerTube API the way NewPipe does —
+KaiOS app. It talks to YouTube's private InnerTube API the way NewPipe does:
 directly, with a real client identity, PO tokens minted server-side via
-BotGuard — and exposes an Invidious-shaped JSON surface.
+BotGuard, and exposes an Invidious-shaped JSON surface.
 
 KaiTube uses the bridge as its primary backend when a Bridge URL is set in
 Settings; public Invidious rotation remains the automatic fallback.
@@ -27,38 +27,67 @@ secret embedded in the app or its URLs**. Abuse protection is layered:
   carries a relative `proxyUrl` with `exp` and an HMAC `sig` over
   `videoId|itag|exp` (6 h TTL). The proxy rejects missing/tampered/expired
   signatures with `403`. The signature is a per-video capability token, not a
-  credential, and it is never stored in the app — it is issued per request.
+  credential, and it is never stored in the app: it is issued per request.
   Set `STREAM_SIGNING_KEY` (a random 64-hex string) so signatures survive
   restarts; otherwise a random per-boot key is used.
-- For a busy public instance, put Cloudflare in front (WAF + edge rate
-  limits) and enable budget alerts.
+- For a public instance, put Cloudflare in front (WAF + edge rate limits), as
+  in Hosting below.
+- **Loopback by default**: the HTTP listener binds `127.0.0.1`, so only a
+  local proxy (Cloudflare Tunnel, nginx, or a container) can reach it.
+  Client-IP buckets read `fly-client-ip`, then `cf-connecting-ip`, then
+  `x-forwarded-for`; those headers are only trustworthy while the port is not
+  directly reachable. Set `HOST=0.0.0.0` only behind your own firewall or
+  container network.
 
 ## Hosting
 
-### Recommended: a residential host + Tailscale Funnel
+### Recommended: a residential host behind Cloudflare Tunnel
 
-This is the reliable setup for playback. YouTube bot-gates shared datacenter
-IPs for the player endpoint ("Sign in to confirm you're not a bot"), so a
-home connection is what makes the bridge work without cookies. Tailscale
-Funnel gives it a stable public HTTPS URL without opening ports or exposing
-your home IP.
+The bridge talks to YouTube directly, and YouTube bot-gates the player endpoint
+on many shared datacenter IPs ("Sign in to confirm you're not a bot"). Run the
+bridge on a home connection and publish it with a Cloudflare Tunnel: stable
+HTTPS hostname, no open ports, no home IP in DNS, and Cloudflare's WAF and rate
+limits in front. The tunnel needs a domain you control (about $10/year at
+cost); a quick tunnel (`cloudflared tunnel --url http://127.0.0.1:8001`) is
+useful for a smoke test but gets a random hostname.
+
+The bridge binds `127.0.0.1` by default, so only the local tunnel can reach it.
+Keep that default.
 
 ```sh
 # 1. Run the bridge (keep it alive; e.g. a launchd service or Docker below)
 WARM_MINTER=1 STREAM_SIGNING_KEY=$(openssl rand -hex 32) deno task start
 
-# 2. One-time: install Tailscale (open-source variant) and sign in
-brew install tailscale
-brew services start tailscale
-tailscale up
+# 2. Create a tunnel
+#    Dashboard flow: dash.cloudflare.com -> Networking -> Tunnels
+brew install cloudflared
+cloudflared tunnel login
+cloudflared tunnel create kaitube-bridge
+cloudflared tunnel route dns kaitube-bridge kaitube-bridge.example.com
 
-# 3. Expose the bridge; prints https://<machine>.<tailnet>.ts.net
-tailscale funnel --bg 8001
+# 3. Run it (or install it as a service)
+cloudflared tunnel --config ~/.cloudflared/config.yml run kaitube-bridge
 ```
 
-Verify: `curl https://<machine>.<tailnet>.ts.net/api/v1/videos/dQw4w9WgXcQ`
-returns streams. Set that URL as KaiTube's **Settings → Bridge → Endpoints →
-Custom** (or as the app's default endpoint).
+`~/.cloudflared/config.yml`:
+
+```yaml
+tunnel: kaitube-bridge
+credentials-file: /Users/you/.cloudflared/<UUID>.json
+ingress:
+  - hostname: kaitube-bridge.example.com
+    service: http://127.0.0.1:8001
+  - service: http_status:404
+```
+
+Verify: `curl https://kaitube-bridge.example.com/api/v1/videos/dQw4w9WgXcQ`
+returns streams. Set that URL as KaiTube's default endpoint or a Custom one.
+
+Add a WAF rate-limiting rule for `/api/v1/latest_version*` and a looser one for
+`/api/*`; the bridge's own buckets are the backstop. Cloudflare sets
+`CF-Connecting-IP`, which the bridge uses for those buckets. Do not enable
+Managed Challenge or Bot Fight Mode: the KaiOS app cannot solve a JavaScript
+challenge, so it looks like an outage.
 
 Keep the host awake and logged in. For an always-on setup, use a Raspberry Pi
 or mini PC with the container and a `--restart unless-stopped` policy:
@@ -69,7 +98,26 @@ docker run -d --restart unless-stopped -p 8001:8001 \
   -e STREAM_SIGNING_KEY=$(openssl rand -hex 32) -e WARM_MINTER=1 kaitube-bridge
 ```
 
-### Cloud hosting (Fly.io) — metadata only, playback often gated
+The image sets `HOST=0.0.0.0` so the container's proxy can reach the bridge.
+
+### Alternative: Tailscale Funnel
+
+Tailscale Funnel publishes a home bridge without opening ports, and its
+`*.ts.net` hostname is free. It cannot use a custom domain and has no WAF or
+edge rate limiting, so prefer Cloudflare Tunnel for a public deployment.
+
+```sh
+brew install tailscale
+brew services start tailscale
+tailscale up
+tailscale funnel --bg 8001      # prints https://<machine>.<tailnet>.ts.net
+```
+
+Keep only one public ingress. Funnel and a tunnel both reaching the bridge mean
+two paths that can forge proxy headers; turn Funnel off (`tailscale funnel
+off`) once the tunnel is live.
+
+### Cloud hosting (Fly.io): metadata only, playback often gated
 
 Fly keeps a machine always-on (no cold starts), and search, channel,
 playlist, and caption endpoints work fine. The **player endpoint is
@@ -92,7 +140,7 @@ fly deploy
 The bridge retries multiple client identities automatically. If playback
 still fails on a cloud host, in order of effort:
 
-1. **Move to a residential host** (above) — the reliable fix, no account risk.
+1. **Move to a residential host** (above), the reliable fix, no account risk.
 2. **Sign requests in with a burner YouTube account** (use a throwaway, not
    your main account; account risk is yours):
    ```sh
@@ -115,7 +163,7 @@ combination proven to run BotGuard under Deno.
 
 ```sh
 deno task start
-# listening on http://localhost:8001
+# listening on http://127.0.0.1:8001 (set HOST=0.0.0.0 to reach it from the LAN)
 ```
 
 Test the endpoints:
@@ -154,7 +202,7 @@ Same shapes as Invidious, CORS `*` on every response.
   errors.
 - Responses are cached in memory: videos 15 min, search 3 min, channel feeds
   5 min, channel info 30 min, playlists 15 min, captions 30 min, transcripts
-  24 h — so repeated traffic across users stays cheap for YouTube and the app.
+  24 h, so repeated traffic across users stays cheap for YouTube and the app.
   Comments pages are not cached (their continuation cursor is bound to a live
   YouTube page); continuation tokens are kept in memory for 30 minutes and are
   retired after use.

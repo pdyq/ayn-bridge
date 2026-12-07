@@ -1,13 +1,14 @@
 /**
- * KaiTube Bridge — a tiny personal backend that talks to YouTube's private
+ * KaiTube Bridge: a tiny personal backend that talks to YouTube's private
  * InnerTube API the same way NewPipe does, and exposes an Invidious-shaped
  * JSON surface for the KaiTube KaiOS app.
  *
  * Run locally:
  *   deno run --allow-net --allow-env --allow-read bridge/server.ts
  *
- * Deploy once to Deno Deploy (see bridge/README.md) or any VPS. Point the
- * KaiTube app's Settings -> Bridge at the URL. Invidious stays the fallback.
+ * Deploy on a VPS, in a container, or at home behind a tunnel (see
+ * bridge/README.md). Point the KaiTube app's Settings -> Bridge at the URL.
+ * Invidious stays the fallback.
  *
  * NOT affiliated with YouTube. For personal use.
  */
@@ -19,8 +20,13 @@ import { buildURL, getHeaders, parseLooseJSON, USER_AGENT } from "bgutils-js/uti
 import { JSDOM } from "jsdom";
 import type { WebPoSignalOutput } from "bgutils-js/shared-types";
 
-const BRIDGE_VERSION = "1.2.1";
+const BRIDGE_VERSION = "1.2.2";
 const PORT = parseInt(Deno.env.get("PORT") || "8001", 10);
+// Bind loopback by default: the bridge is meant to sit behind a local proxy
+// (cloudflared, nginx, or a container) that supplies the client IP. Set
+// HOST=0.0.0.0 only when the port is protected by a firewall or a container
+// network, because clients can otherwise forge the proxy headers.
+const HOST = (Deno.env.get("HOST") || "127.0.0.1").trim();
 const REQUEST_KEY = "O43z0dpjhgX20SCx4KAo";
 
 // Optional YouTube cookies (a burner account recommended). Signing requests
@@ -1534,18 +1540,19 @@ function withCors(response: Response): Response {
 }
 
 function clientIp(request: Request, info: Deno.ServeHandlerInfo): string {
-  const flyIp = request.headers.get("fly-client-ip");
-  if (flyIp) return flyIp.trim();
-  const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) {
-    const first = forwarded.split(",")[0].trim();
-    if (first) return first;
+  // Prefer the headers set by the edge that terminates the connection. Fly
+  // overwrites fly-client-ip, and Cloudflare overwrites cf-connecting-ip.
+  for (const name of ["fly-client-ip", "cf-connecting-ip", "x-forwarded-for"]) {
+    const raw = request.headers.get(name);
+    if (!raw) continue;
+    const first = raw.split(",")[0].trim();
+    if (first) return first.slice(0, 64);
   }
   const remote = info.remoteAddr as Deno.NetAddr | undefined;
   return remote?.hostname || "unknown";
 }
 
-Deno.serve({ port: PORT }, async (request: Request, info: Deno.ServeHandlerInfo) => {
+Deno.serve({ port: PORT, hostname: HOST }, async (request: Request, info: Deno.ServeHandlerInfo) => {
   const startedAt = Date.now();
   let response: Response;
 
@@ -1637,7 +1644,7 @@ if (Deno.env.get("WARM_MINTER") === "1") {
   });
 }
 
-console.error(`[bridge] KaiTube bridge v${BRIDGE_VERSION} listening on port ${PORT}`);
+console.error(`[bridge] KaiTube bridge v${BRIDGE_VERSION} listening on ${HOST}:${PORT}`);
 console.error(
   `[bridge] cookie auth: ${YOUTUBE_COOKIE ? "enabled" : "disabled"}`
 );
