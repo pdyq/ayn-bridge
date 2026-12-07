@@ -20,7 +20,7 @@ import { buildURL, getHeaders, parseLooseJSON, USER_AGENT } from "bgutils-js/uti
 import { JSDOM } from "jsdom";
 import type { WebPoSignalOutput } from "bgutils-js/shared-types";
 
-const BRIDGE_VERSION = "1.2.3";
+const BRIDGE_VERSION = "1.2.4";
 const PORT = parseInt(Deno.env.get("PORT") || "8001", 10);
 // Bind loopback by default: the bridge is meant to sit behind a local proxy
 // (cloudflared, nginx, or a container) that supplies the client IP. Set
@@ -1539,13 +1539,28 @@ function withCors(response: Response): Response {
   return new Response(response.body, { status: response.status, headers });
 }
 
+// Trust only headers that our own edge writes. Cloudflare always overwrites
+// cf-connecting-ip on proxied requests; Fly only sets fly-client-ip when
+// FLY_APP_NAME is present. A public client can otherwise forge fly-client-ip
+// through the tunnel and get a fresh rate-limit bucket on every request.
+const TRUST_FLY_HEADERS = Boolean(Deno.env.get("FLY_APP_NAME"));
+
 function clientIp(request: Request, info: Deno.ServeHandlerInfo): string {
-  // Prefer the headers set by the edge that terminates the connection. Fly
-  // overwrites fly-client-ip, and Cloudflare overwrites cf-connecting-ip.
-  for (const name of ["fly-client-ip", "cf-connecting-ip", "x-forwarded-for"]) {
-    const raw = request.headers.get(name);
-    if (!raw) continue;
-    const first = raw.split(",")[0].trim();
+  const cf = request.headers.get("cf-connecting-ip");
+  if (cf) {
+    const first = cf.split(",")[0].trim();
+    if (first) return first.slice(0, 64);
+  }
+  if (TRUST_FLY_HEADERS) {
+    const fly = request.headers.get("fly-client-ip");
+    if (fly) {
+      const first = fly.split(",")[0].trim();
+      if (first) return first.slice(0, 64);
+    }
+  }
+  const forwarded = request.headers.get("x-forwarded-for");
+  if (forwarded) {
+    const first = forwarded.split(",")[0].trim();
     if (first) return first.slice(0, 64);
   }
   const remote = info.remoteAddr as Deno.NetAddr | undefined;

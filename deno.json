@@ -6,7 +6,7 @@
     "youtubei.js": "npm:youtubei.js@18.3.0"
   },
   "tasks": {
-    "start": "deno run --allow-net --allow-env --allow-read server.ts",
+    "start": "deno run --allow-net --allow-env=PORT,HOST,YOUTUBE_COOKIE,RATE_LIMIT_PER_MIN,STREAM_RATE_LIMIT_PER_MIN,MAX_CONCURRENT,STREAM_SIGNING_KEY,WARM_MINTER,FLY_APP_NAME,UNDICI_NO_WASM_SIMD,UNDICI_USE_MILO,BUF_BIGINT_DISABLE,CI,JEST_WORKER_ID,no_proxy,NO_PROXY,http_proxy,HTTP_PROXY,https_proxy,HTTPS_PROXY,TMPDIR,TMP,TEMP server.ts",
     "check": "deno check server.ts"
   }
 }
