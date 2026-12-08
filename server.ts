@@ -20,7 +20,7 @@ import { buildURL, getHeaders, parseLooseJSON, USER_AGENT } from "bgutils-js/uti
 import { JSDOM } from "jsdom";
 import type { WebPoSignalOutput } from "bgutils-js/shared-types";
 
-const BRIDGE_VERSION = "1.2.4";
+const BRIDGE_VERSION = "1.2.5";
 const PORT = parseInt(Deno.env.get("PORT") || "8001", 10);
 // Bind loopback by default: the bridge is meant to sit behind a local proxy
 // (cloudflared, nginx, or a container) that supplies the client IP. Set
@@ -52,6 +52,17 @@ const RATE_BUCKETS_LIMIT = 5000;
 // YouTube IP reputation.
 const MAX_CONCURRENT = Number(Deno.env.get("MAX_CONCURRENT") || 8);
 
+// Whole-bridge ceiling. Per-IP buckets stop one client from hammering;
+// this keeps a crowd or a botnet from saturating the home uplink.
+const GLOBAL_RATE_LIMIT_PER_MIN = Number(
+  Deno.env.get("GLOBAL_RATE_LIMIT_PER_MIN") || 600
+);
+
+// Stream bodies outlive MAX_CONCURRENT, so they get their own limit.
+const MAX_CONCURRENT_STREAMS = Number(
+  Deno.env.get("MAX_CONCURRENT_STREAMS") || 8
+);
+
 // Signing key for stream-proxy URLs. Stable across restarts when set;
 // otherwise a random per-boot key (old URLs die with the restart, which is
 // fine because the app re-fetches video data on demand).
@@ -70,6 +81,8 @@ Platform.shim.eval = async (data: Types.BuildScriptResult) =>
 // ---------------------------------------------------------------- Innertube
 
 const innertubeCache = new Map<string, Promise<Innertube>>();
+// Even with validated regions, cap the sessions we keep alive.
+const INNERTUBE_SESSION_LIMIT = 32;
 
 function getInnertube(region: string): Promise<Innertube> {
   const key = (region || "US").toUpperCase().slice(0, 8);
@@ -91,6 +104,10 @@ function getInnertube(region: string): Promise<Innertube> {
       throw err;
     });
     innertubeCache.set(key, session);
+    if (innertubeCache.size > INNERTUBE_SESSION_LIMIT) {
+      const oldest = innertubeCache.keys().next().value;
+      if (oldest !== undefined && oldest !== key) innertubeCache.delete(oldest);
+    }
   }
   return session;
 }
@@ -114,6 +131,13 @@ function evictSession(region: string, err: unknown) {
     innertubeCache.delete(key);
     console.error("[bridge] session evicted due to bot error");
   }
+}
+
+// Only ISO-shaped regions are forwarded; anything else falls back to US so
+// clients cannot mint unbounded Innertube sessions with junk values.
+function getRegion(url: URL): string {
+  const raw = (url.searchParams.get("region") || "").trim().toUpperCase();
+  return /^[A-Z]{2}$/.test(raw) ? raw : "US";
 }
 
 // ------------------------------------------------------------ response cache
@@ -170,6 +194,22 @@ function pruneRateBuckets() {
   }
 }
 
+// Whole-bridge ceiling, independent of client IP.
+const globalBucket = { tokens: GLOBAL_RATE_LIMIT_PER_MIN, updated: Date.now() };
+
+function takeGlobalToken(): boolean {
+  const now = Date.now();
+  const refillPerMs = GLOBAL_RATE_LIMIT_PER_MIN / 60000;
+  globalBucket.tokens = Math.min(
+    GLOBAL_RATE_LIMIT_PER_MIN,
+    globalBucket.tokens + (now - globalBucket.updated) * refillPerMs
+  );
+  globalBucket.updated = now;
+  if (globalBucket.tokens < 1) return false;
+  globalBucket.tokens -= 1;
+  return true;
+}
+
 // -------------------------------------------------------------- concurrency
 
 let activeWork = 0;
@@ -193,6 +233,52 @@ async function withWorkSlot<T>(fn: () => Promise<T>): Promise<T | Response> {
   } finally {
     activeWork--;
   }
+}
+
+// A work slot is released when the upstream headers arrive, not when the
+// video finishes, so concurrent transfers need their own counter.
+let activeStreams = 0;
+
+function trackedBody(
+  body: ReadableStream<Uint8Array>,
+  onClose: () => void
+): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    onClose();
+  };
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          release();
+          controller.close();
+          return;
+        }
+        controller.enqueue(value);
+      } catch (err) {
+        release();
+        controller.error(err);
+      }
+    },
+    cancel(reason) {
+      release();
+      return reader.cancel(reason);
+    }
+  });
+}
+
+function streamBusy(): Response {
+  const response = json(
+    { error: "The bridge is at its stream limit. Try again shortly." },
+    503
+  );
+  response.headers.set("Retry-After", "2");
+  return response;
 }
 
 // ---------------------------------------------------------------- stream sig
@@ -612,7 +698,7 @@ async function handleSearch(url: URL): Promise<Record<string, unknown>> {
   const q = (url.searchParams.get("q") || "").trim();
   if (!q) return [] as unknown as Record<string, unknown>;
   const page = Math.max(1, parseInt(url.searchParams.get("page") || "1", 10) || 1);
-  const region = url.searchParams.get("region") || "US";
+  const region = getRegion(url);
   const typeRaw = (url.searchParams.get("type") || "all").toLowerCase();
   const type = typeRaw === "video" || typeRaw === "channel" ? typeRaw : "all";
 
@@ -719,7 +805,7 @@ async function handleComments(
   videoId: string,
   url: URL
 ): Promise<Record<string, unknown>> {
-  const region = url.searchParams.get("region") || "US";
+  const region = getRegion(url);
   const sortRaw = (
     url.searchParams.get("sort_by") ||
     url.searchParams.get("sort") ||
@@ -1001,13 +1087,15 @@ async function buildVideoPayload(videoId: string, region: string): Promise<Recor
 }
 
 async function handleVideo(videoId: string, url: URL): Promise<Record<string, unknown>> {
-  const region = url.searchParams.get("region") || "US";
+  const region = getRegion(url);
   return await getVideoPayload(videoId, region);
 }
 
 // ------------------------------------------------------------- stream proxy
 
 async function handleStreamProxy(url: URL, request: Request): Promise<Response> {
+  if (activeStreams >= MAX_CONCURRENT_STREAMS) return streamBusy();
+
   const videoId = (url.searchParams.get("id") || "").trim();
   const itag = parseInt(url.searchParams.get("itag") || "0", 10);
   if (!videoId || !itag) {
@@ -1030,7 +1118,7 @@ async function handleStreamProxy(url: URL, request: Request): Promise<Response> 
     return json({ error: "Stream URL expired" }, 403);
   }
 
-  const region = url.searchParams.get("region") || "US";
+  const region = getRegion(url);
 
   const streamHeaders = new Headers();
   streamHeaders.set("user-agent", USER_AGENT);
@@ -1103,13 +1191,26 @@ async function handleStreamProxy(url: URL, request: Request): Promise<Response> 
   if (acceptRanges) headers.set("Accept-Ranges", acceptRanges);
   headers.set("Cache-Control", "private, max-age=3600");
 
-  return new Response(upstream.body, { status: upstream.status, headers });
+  // Re-check after the awaits, then hold the slot until the body ends or
+  // the client disconnects.
+  if (activeStreams >= MAX_CONCURRENT_STREAMS) {
+    if (upstream.body) await upstream.body.cancel().catch(() => {});
+    return streamBusy();
+  }
+  activeStreams++;
+  const body = upstream.body
+    ? trackedBody(upstream.body, () => {
+        activeStreams--;
+      })
+    : null;
+
+  return new Response(body, { status: upstream.status, headers });
 }
 
 // ----------------------------------------------------------------- trending
 
 async function handleTrending(url: URL): Promise<Response> {
-  const region = url.searchParams.get("region") || "US";
+  const region = getRegion(url);
   const innertube = await getInnertube(region);
 
   // Anonymous FEtrending browse is rejected by YouTube for most clients as of
@@ -1144,7 +1245,7 @@ async function handleTrending(url: URL): Promise<Response> {
 // ----------------------------------------------------------------- playlists
 
 async function handlePlaylist(playlistId: string, url: URL): Promise<Record<string, unknown>> {
-  const region = url.searchParams.get("region") || "US";
+  const region = getRegion(url);
   const cacheKey = `playlist:${playlistId}:${region.toUpperCase()}`;
   const cached = cacheGet(cacheKey);
   if (cached) return cached as Record<string, unknown>;
@@ -1224,7 +1325,7 @@ async function getChannelProfile(
 }
 
 async function handleChannelInfo(ucid: string, url: URL): Promise<Record<string, unknown>> {
-  const region = url.searchParams.get("region") || "US";
+  const region = getRegion(url);
   const cacheKey = `channel-info:${ucid}:${region.toUpperCase()}`;
   const cached = cacheGet(cacheKey);
   if (cached) return cached as Record<string, unknown>;
@@ -1268,7 +1369,7 @@ async function handleChannelInfo(ucid: string, url: URL): Promise<Record<string,
 // ---------------------------------------------------------------- captions
 
 async function handleCaptions(videoId: string, url: URL): Promise<Record<string, unknown>> {
-  const region = url.searchParams.get("region") || "US";
+  const region = getRegion(url);
   const lang = (url.searchParams.get("lang") || "").trim();
   const cacheKey = `captions:${videoId}:${lang || "tracks"}:${region.toUpperCase()}`;
   const cached = cacheGet(cacheKey);
@@ -1387,7 +1488,7 @@ function decodeXml(text: string): string {
 // ------------------------------------------------------------ raw item maps
 
 async function handleChannel(ucid: string, url: URL): Promise<Record<string, unknown>[]> {
-  const region = url.searchParams.get("region") || "US";
+  const region = getRegion(url);
   const cacheKey = `channel-latest:${ucid}:${region.toUpperCase()}`;
   const cached = cacheGet(cacheKey);
   if (cached) return cached as Record<string, unknown>[];
@@ -1581,6 +1682,15 @@ Deno.serve({ port: PORT, hostname: HOST }, async (request: Request, info: Deno.S
     const isStreamProxy = pathname === "/api/v1/latest_version";
     const isHealth =
       pathname === "/" || pathname === "/health" || pathname === "/api/v1/stats";
+
+    if (!isHealth && !takeGlobalToken()) {
+      response = withCors(
+        json({ error: "The bridge is busy. Try again shortly." }, 429)
+      );
+      response.headers.set("Retry-After", "30");
+      console.error(`[req] ${request.method} ${pathname} ${response.status} ${Date.now() - startedAt}ms ip=${ip}`);
+      return response;
+    }
 
     if (!isHealth) {
       const bucketKey = `${ip}:${isStreamProxy ? "stream" : "api"}`;

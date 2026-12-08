@@ -23,6 +23,14 @@ secret embedded in the app or its URLs**. Abuse protection is layered:
 - **Global concurrency cap** (`MAX_CONCURRENT`, default 8) around all YouTube
   work, so one 512 MB machine and your YouTube IP stay alive under load;
   excess requests get `503` + `Retry-After`.
+- **Whole-bridge rate ceiling** (`GLOBAL_RATE_LIMIT_PER_MIN`, default 600) in
+  addition to the per-IP buckets, plus a separate cap on live stream transfers
+  (`MAX_CONCURRENT_STREAMS`, default 8). `MAX_CONCURRENT` covers only the
+  fetch-to-headers phase, so stream bodies need their own limit or a busy
+  public instance can saturate the host uplink.
+- **Validated regions**: `region` must be two letters, otherwise it falls back
+  to `US`, and the Innertube session cache is capped, so junk values cannot
+  grow the session pool.
 - **Short-lived signed stream URLs**: each stream in `/api/v1/videos/{id}`
   carries a relative `proxyUrl` with `exp` and an HMAC `sig` over
   `videoId|itag|exp` (6 h TTL). The proxy rejects missing/tampered/expired
